@@ -23,6 +23,8 @@ extends Node3D
 @export_range(0.0, 1.0, 0.02) var far_base_density: float = 0.42
 @export_range(4.0, 20.0, 0.5) var far_tree_height: float = 12.0
 @export_range(1.0, 6.0, 0.1) var far_stlanik_height: float = 3.0
+# ОБЩАЯ ШИРИНА ДАЛЬНИХ ДЕРЕВЕЙ. МЕНЯЕТСЯ НА ХОДУ, КОД ПРАВИТЬ НЕ НУЖНО.
+@export_range(0.5, 2.0, 0.05) var far_width_scale: float = 1.0
 
 const HEIGHTMAP_PATH := "res://Heightmap/60_332_151_244_11_2048_2048_16bit.png"
 const FAST_SAT_PATH := "res://terrain_data/karamken_hd_sat.jpg"
@@ -56,6 +58,14 @@ const BURST_CONC := 6
 const BURST_LEN := 2.5
 const TELEPORT_DIST := 55.0
 const FAR_REBUILD_DIST := 900.0
+
+# БАЗОВЫЕ ПРОПОРЦИИ БИЛБОРДА, КАК В ВЫБОРКЕ. НУЖНЫ ДЛЯ ПЕРЕСЧЁТА ШИРИНЫ.
+const IMP_ASPECT_TREE := 0.44
+const IMP_ASPECT_BUSH := 1.5
+# ЗАМЕР РЕАЛЬНЫХ ГРАНИЦ ДЕРЕВА ВНУТРИ КАРТИНКИ
+const IMP_SCAN_SIDE := 256
+const IMP_ALPHA_CUT := 0.35
+const IMP_WHITE_CUT := 0.88
 
 var baked_heights := PackedFloat32Array()
 var baked_grid_w: int = 0
@@ -105,7 +115,9 @@ var far_ready: bool = false
 var far_bounds: float = 9000.0
 var far_tree_cap: int = 0
 var far_stlanik_cap: int = 0
-
+# РЕЗУЛЬТАТ ЗАМЕРА ИМПОСТОРОВ: КАДР ДЕРЕВА И ЕГО НАСТОЯЩИЕ ПРОПОРЦИИ
+var imp_info_a: Dictionary = {}
+var imp_info_b: Dictionary = {}
 
 func _ready() -> void:
 	if Engine.is_editor_hint():
@@ -145,10 +157,8 @@ func _ready() -> void:
 	_watch_and_bake()
 	print("=== МИР КАРАМКЕНА: стена леса, полоса 220-1200 м, шаг ~5 м ===")
 
-
 func _exit_tree() -> void:
 	far_building = false
-
 
 func _find_player_node(root: Node) -> Node3D:
 	for candidate: String in ["player", "Player"]:
@@ -160,14 +170,12 @@ func _find_player_node(root: Node) -> Node3D:
 			return ch as Node3D
 	return null
 
-
 func _seg_count() -> int:
 	if paths_manager and is_instance_valid(paths_manager) and "cached_segments" in paths_manager:
 		var segs: Array = paths_manager.get("cached_segments")
 		if segs != null:
 			return segs.size()
 	return 0
-
 
 func _watch_and_bake() -> void:
 	var stable: int = 0
@@ -194,7 +202,6 @@ func _watch_and_bake() -> void:
 				_stream_start()
 			if far_forest_enabled and not far_ready:
 				_far_rebuild()
-
 
 func _bake_info_cache(seg_snapshot: int) -> void:
 	if info_building:
@@ -293,11 +300,9 @@ func _bake_info_cache(seg_snapshot: int) -> void:
 	info_building = false
 	print("=== КЭШ РАСТИТЕЛЬНОСТИ: %d ячеек готов ===" % INFO_TOTAL)
 
-
 func invalidate_vegetation_cache() -> void:
 	info_built_seg = -1
 	far_ready = false
-
 
 # ================= ДАЛЬНИЙ ЛЕС: 2 MultiMesh, 2 вызова =================
 
@@ -315,8 +320,60 @@ func _make_unit_billboard() -> ArrayMesh:
 	m.custom_aabb = AABB(Vector3(-40.0, -40.0, -40.0), Vector3(80.0, 80.0, 80.0))
 	return m
 
+# ЗАМЕР: НАХОДИМ ГРАНИЦЫ НЕПРОЗРАЧНОГО ДЕРЕВА ВНУТРИ КАРТИНКИ.
+# ПУСТОЕ БЕЛОЕ ПОЛЕ БОЛЬШЕ НЕ ВЛИЯЕТ НА РАЗМЕР И ПОСАДКУ.
+func _measure_impostor(tex: Texture2D) -> Dictionary:
+	var out := {"rect": Vector4(0.0, 0.0, 1.0, 1.0), "aspect": 0.0}
+	if tex == null:
+		return out
+	var img := tex.get_image()
+	if img == null:
+		return out
+	if img.is_compressed():
+		img.decompress()
+	img.resize(IMP_SCAN_SIDE, IMP_SCAN_SIDE, Image.INTERPOLATE_BILINEAR)
+	var has_alpha := img.detect_alpha() != Image.ALPHA_NONE
+	var min_x := IMP_SCAN_SIDE
+	var min_y := IMP_SCAN_SIDE
+	var max_x := -1
+	var max_y := -1
+	for y in range(IMP_SCAN_SIDE):
+		for x in range(IMP_SCAN_SIDE):
+			var c := img.get_pixel(x, y)
+			var solid := false
+			if has_alpha:
+				solid = c.a > IMP_ALPHA_CUT
+			else:
+				solid = minf(c.r, minf(c.g, c.b)) < IMP_WHITE_CUT
+			if solid:
+				if x < min_x: min_x = x
+				if x > max_x: max_x = x
+				if y < min_y: min_y = y
+				if y > max_y: max_y = y
+	if max_x < 0:
+		return out
+	var pad := 2.0 / float(IMP_SCAN_SIDE)
+	var u0 := clampf(float(min_x) / float(IMP_SCAN_SIDE) - pad, 0.0, 1.0)
+	var v0 := clampf(float(min_y) / float(IMP_SCAN_SIDE) - pad, 0.0, 1.0)
+	var u1 := clampf(float(max_x + 1) / float(IMP_SCAN_SIDE) + pad, 0.0, 1.0)
+	var v1 := clampf(float(max_y + 1) / float(IMP_SCAN_SIDE) + pad, 0.0, 1.0)
+	var w := maxf(0.02, u1 - u0)
+	var h := maxf(0.02, v1 - v0)
+	var frame_aspect := float(tex.get_width()) / float(maxi(1, tex.get_height()))
+	out["rect"] = Vector4(u0, v0, w, h)
+	out["aspect"] = clampf((w / h) * frame_aspect, 0.10, 3.0)
+	return out
 
-func _far_shader(tex_a: Texture2D, tex_b: Texture2D, fade_in_a: float, fade_in_b: float, fade_out: float) -> ShaderMaterial:
+# ВОССТАНОВЛЕНИЕ ПРОПОРЦИЙ: ШИРИНА БИЛБОРДА ПОД НАСТОЯЩЕЕ ДЕРЕВО
+func _imp_corr(info: Dictionary, base_aspect: float) -> float:
+	if info.is_empty():
+		return 1.0
+	var asp: float = float(info.get("aspect", 0.0))
+	if asp <= 0.001:
+		return 1.0
+	return clampf(asp / base_aspect * far_width_scale, 0.15, 8.0)
+
+func _far_shader(tex_a: Texture2D, tex_b: Texture2D, fade_in_a: float, fade_in_b: float, fade_out: float, base_aspect: float) -> ShaderMaterial:
 	var sh := Shader.new()
 	sh.code = """
 shader_type spatial;
@@ -329,9 +386,16 @@ uniform float fade_in_b = 260.0;
 uniform float fade_out = 5000.0;
 uniform bool is_winter = false;
 uniform vec3 haze_col : source_color = vec3(0.55, 0.61, 0.68);
+// КАДР ДЕРЕВА ВНУТРИ КАРТИНКИ И ПОПРАВКА ШИРИНЫ ПОД КАЖДЫЙ ИМПОСТОР
+uniform vec4 rect_a = vec4(0.0, 0.0, 1.0, 1.0);
+uniform vec4 rect_b = vec4(0.0, 0.0, 1.0, 1.0);
+uniform float corr_a = 1.0;
+uniform float corr_b = 1.0;
 varying float v_vis;
 varying float v_seed;
 varying float v_haze;
+varying float v_pick;
+varying vec2 v_uv;
 void vertex() {
 	vec3 wp = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	float sx = length(MODEL_MATRIX[0].xyz);
@@ -342,6 +406,10 @@ void vertex() {
 	v_vis = fin * fout;
 	v_haze = smoothstep(fade_in_b, fade_out, d);
 	v_seed = fract(sin(dot(wp.xz, vec2(12.9898, 78.233))) * 43758.5453);
+	v_pick = step(v_seed, 0.5);
+	vec4 r = mix(rect_b, rect_a, v_pick);
+	sx *= mix(corr_b, corr_a, v_pick);
+	v_uv = r.xy + UV * r.zw;
 	vec3 cam_right = normalize(INV_VIEW_MATRIX[0].xyz);
 	vec3 cam_up = normalize(INV_VIEW_MATRIX[1].xyz);
 	vec3 world = wp + cam_right * (VERTEX.x * sx * v_vis) + cam_up * (VERTEX.y * sy * v_vis);
@@ -350,7 +418,7 @@ void vertex() {
 }
 void fragment() {
 	if (v_vis <= 0.02 || !has_tex) discard;
-	vec4 s = (v_seed < 0.5) ? texture(imp_a, UV) : texture(imp_b, UV);
+	vec4 s = (v_pick > 0.5) ? texture(imp_a, v_uv) : texture(imp_b, v_uv);
 	float min_c = min(s.r, min(s.g, s.b));
 	float white_cut = 1.0 - smoothstep(0.74, 0.90, min_c);
 	float a = clamp(s.a * white_cut * 1.5, 0.0, 1.0);
@@ -373,12 +441,15 @@ void fragment() {
 	m.set_shader_parameter("fade_in_b", fade_in_b)
 	m.set_shader_parameter("fade_out", fade_out)
 	m.set_shader_parameter("has_tex", tex_a != null)
+	m.set_shader_parameter("rect_a", imp_info_a.get("rect", Vector4(0.0, 0.0, 1.0, 1.0)))
+	m.set_shader_parameter("rect_b", imp_info_b.get("rect", Vector4(0.0, 0.0, 1.0, 1.0)))
+	m.set_shader_parameter("corr_a", _imp_corr(imp_info_a, base_aspect))
+	m.set_shader_parameter("corr_b", _imp_corr(imp_info_b, base_aspect))
 	if tex_a:
 		m.set_shader_parameter("imp_a", tex_a)
 	if tex_b:
 		m.set_shader_parameter("imp_b", tex_b)
 	return m
-
 
 func _far_no_cull(mmi: MultiMeshInstance3D) -> void:
 	mmi.ignore_occlusion_culling = true
@@ -389,7 +460,6 @@ func _far_no_cull(mmi: MultiMeshInstance3D) -> void:
 	if "custom_aabb" in mmi.multimesh:
 		mmi.multimesh.set("custom_aabb", mmi.custom_aabb)
 
-
 func _build_far_forest_nodes() -> void:
 	var ta: Texture2D = load(LARCH_IMP_A) if ResourceLoader.exists(LARCH_IMP_A) else null
 	var tb: Texture2D = load(LARCH_IMP_B) if ResourceLoader.exists(LARCH_IMP_B) else null
@@ -397,6 +467,12 @@ func _build_far_forest_nodes() -> void:
 		ta = tb
 	if not tb and ta:
 		tb = ta
+	# ЗАМЕРЯЕМ ОБА ИМПОСТОРА ДО СОЗДАНИЯ МАТЕРИАЛОВ
+	imp_info_a = _measure_impostor(ta)
+	imp_info_b = _measure_impostor(tb)
+	print("=== ИМПОСТОРЫ: A кадр %s пропорции %.2f | B кадр %s пропорции %.2f ===" % [
+		str(imp_info_a.get("rect", Vector4())), float(imp_info_a.get("aspect", 0.0)),
+		str(imp_info_b.get("rect", Vector4())), float(imp_info_b.get("aspect", 0.0))])
 	var radius: float = far_forest_km * 1000.0
 	far_bounds = radius * 2.2 + 2000.0
 	var k: float = far_wall_multiplier
@@ -410,7 +486,7 @@ func _build_far_forest_nodes() -> void:
 	far_trees_mmi = MultiMeshInstance3D.new()
 	far_trees_mmi.name = "FarForestLarch"
 	far_trees_mmi.multimesh = mm_t
-	far_trees_mat = _far_shader(ta, tb, 150.0, 260.0, radius)
+	far_trees_mat = _far_shader(ta, tb, 150.0, 260.0, radius, IMP_ASPECT_TREE)
 	mm_t.mesh.surface_set_material(0, far_trees_mat)
 	far_trees_mmi.material_override = far_trees_mat
 	far_trees_mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
@@ -425,14 +501,13 @@ func _build_far_forest_nodes() -> void:
 	far_stlanik_mmi = MultiMeshInstance3D.new()
 	far_stlanik_mmi.name = "FarForestStlanik"
 	far_stlanik_mmi.multimesh = mm_s
-	far_stlanik_mat = _far_shader(ta, tb, 120.0, 220.0, radius * 0.85)
+	far_stlanik_mat = _far_shader(ta, tb, 120.0, 220.0, radius * 0.85, IMP_ASPECT_BUSH)
 	mm_s.mesh.surface_set_material(0, far_stlanik_mat)
 	far_stlanik_mmi.material_override = far_stlanik_mat
 	far_stlanik_mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	far_stlanik_mmi.visible = false
 	add_child(far_stlanik_mmi)
 	_far_no_cull(far_stlanik_mmi)
-
 
 func _far_rebuild() -> void:
 	if far_building or not far_forest_enabled or not info_ready:
@@ -449,7 +524,6 @@ func _far_rebuild() -> void:
 		_far_sample(center, radius, attempts, true))
 	WorkerThreadPool.add_task(func() -> void:
 		_far_sample(center, radius * 0.85, int(attempts * 0.75), false))
-
 
 # Полосы: near — стена с шагом ~5 м, mid — сплошной массив, far — текстура леса.
 func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool) -> void:
@@ -483,7 +557,7 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	var max_alt: float = 860.0 if want_trees else 1100.0
 	var max_slope: float = 0.46 if want_trees else 0.56
 	var base_h: float = far_tree_height if want_trees else far_stlanik_height
-	var aspect: float = 0.44 if want_trees else 1.5
+	var aspect: float = IMP_ASPECT_TREE if want_trees else IMP_ASPECT_BUSH
 	var floor_d: float = far_base_density
 
 	for _i in range(attempts):
@@ -557,7 +631,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	far_done.append({"trees": want_trees, "buf": buf, "count": accepted})
 	far_mutex.unlock()
 
-
 func _far_flush() -> void:
 	if far_done.is_empty():
 		return
@@ -587,7 +660,6 @@ func _far_flush() -> void:
 			"лиственница" if want_trees else "стланик", cnt, cnt * 2])
 	far_ready = true
 	far_building = false
-
 
 func _stream_start() -> void:
 	var root := get_tree().current_scene
@@ -620,7 +692,6 @@ func _stream_start() -> void:
 	stream_burst_until = stream_now + BURST_LEN
 	print("=== ПОДГРУЗКА: систем %d | дальний пояс на одном MultiMesh ===" % stream_managers.size())
 
-
 func _stream_scan(root: Node) -> void:
 	stream_managers.clear()
 	stream_fades.clear()
@@ -651,7 +722,6 @@ func _stream_scan(root: Node) -> void:
 			continue
 		stream_managers.append({"node": n, "map": d, "ids": [], "cc": -1, "dirty": true})
 
-
 func _stream_nodes(m: Dictionary) -> void:
 	var n = m["node"]
 	if not is_instance_valid(n):
@@ -667,7 +737,6 @@ func _stream_nodes(m: Dictionary) -> void:
 			new_ids.append((ch as MultiMeshInstance3D).get_instance_id())
 	m["ids"] = new_ids
 
-
 func _stream_dict(m: Dictionary, key: String) -> Dictionary:
 	var n = m["node"]
 	if not is_instance_valid(n):
@@ -675,11 +744,9 @@ func _stream_dict(m: Dictionary, key: String) -> Dictionary:
 	var v = n.get(m["map"][key])
 	return v if v is Dictionary else {}
 
-
 func _stream_cell(m: Dictionary, w: Vector3) -> Vector2i:
 	var cs: float = float(m["node"].get("cell_size"))
 	return Vector2i(int(floorf(w.x / cs)), int(floorf(w.z / cs)))
-
 
 func _stream_dispatch(m: Dictionary, cell: Vector2i) -> void:
 	var n = m["node"]
@@ -695,7 +762,6 @@ func _stream_dispatch(m: Dictionary, cell: Vector2i) -> void:
 		return
 	n.call(m["map"]["dispatch"], cell)
 
-
 func _stream_teleport() -> void:
 	stream_burst_until = stream_now + BURST_LEN
 	for m: Dictionary in stream_managers:
@@ -708,7 +774,6 @@ func _stream_teleport() -> void:
 		n.set(m["map"]["center"], Vector2i(99999, 99999))
 		m["dirty"] = true
 
-
 func _stream_tick(delta: float) -> void:
 	stream_now += delta
 	if not stream_on:
@@ -718,7 +783,6 @@ func _stream_tick(delta: float) -> void:
 		if root:
 			tracked_player = _find_player_node(root)
 		return
-
 	stream_scan_cd -= delta
 	if stream_scan_cd <= 0.0:
 		stream_scan_cd = 4.0
@@ -732,7 +796,6 @@ func _stream_tick(delta: float) -> void:
 				if n != self and ("cell_size" in n) and not known.has(n) and ("in_flight_cells" in n or "in_flight_near" in n or "active_grass_cells" in n):
 					_stream_scan(root2)
 					break
-
 	var p: Vector3 = tracked_player.global_position
 	var step: float = Vector2(p.x - stream_prev.x, p.z - stream_prev.z).length()
 	if step > TELEPORT_DIST:
@@ -742,7 +805,6 @@ func _stream_tick(delta: float) -> void:
 		var inst := Vector2(p.x - stream_prev.x, p.z - stream_prev.z) / delta
 		stream_vel = stream_vel.lerp(inst, clampf(delta * 6.0, 0.0, 1.0))
 	stream_prev = p
-
 	var found_dead := false
 	for m: Dictionary in stream_managers:
 		_stream_nodes(m)
@@ -766,7 +828,6 @@ func _stream_tick(delta: float) -> void:
 	if found_dead:
 		for m: Dictionary in stream_managers:
 			m["dirty"] = true
-
 	var i: int = stream_fades.size() - 1
 	while i >= 0:
 		var f: Dictionary = stream_fades[i]
@@ -788,7 +849,6 @@ func _stream_tick(delta: float) -> void:
 			f["t"] = t
 			mm2.transparency = clampf(1.0 - t * t * (3.0 - 2.0 * t), 0.0, 1.0)
 		i -= 1
-
 	var burst: bool = stream_now < stream_burst_until
 	var ahead: Vector3 = p
 	if stream_vel.length() > 0.15:
@@ -818,7 +878,6 @@ func _stream_tick(delta: float) -> void:
 			if _stream_dict(m, "flight").size() >= conc:
 				break
 			_stream_dispatch(m, c)
-
 
 func _process(delta: float) -> void:
 	if Engine.is_editor_hint():
@@ -851,16 +910,19 @@ func _process(delta: float) -> void:
 	if far_trees_mat:
 		far_trees_mat.set_shader_parameter("is_winter", winter_on)
 		far_trees_mat.set_shader_parameter("fade_out", far_forest_km * 1000.0)
+		far_trees_mat.set_shader_parameter("corr_a", _imp_corr(imp_info_a, IMP_ASPECT_TREE))
+		far_trees_mat.set_shader_parameter("corr_b", _imp_corr(imp_info_b, IMP_ASPECT_TREE))
 	if far_stlanik_mat:
 		far_stlanik_mat.set_shader_parameter("is_winter", winter_on)
 		far_stlanik_mat.set_shader_parameter("fade_out", far_forest_km * 850.0)
+		far_stlanik_mat.set_shader_parameter("corr_a", _imp_corr(imp_info_a, IMP_ASPECT_BUSH))
+		far_stlanik_mat.set_shader_parameter("corr_b", _imp_corr(imp_info_b, IMP_ASPECT_BUSH))
 	_far_flush()
 	if far_forest_enabled and far_ready and not far_building and tracked_player:
 		var moved: float = Vector2(tracked_player.global_position.x - far_center.x, tracked_player.global_position.z - far_center.z).length()
 		if moved > FAR_REBUILD_DIST:
 			_far_rebuild()
 	_stream_tick(delta)
-
 
 func _rebuild_trail_texture(trail: PackedVector3Array, center: Vector3) -> void:
 	if not trail_img or not trail_tex or not snow_patch_mat:
@@ -878,7 +940,6 @@ func _rebuild_trail_texture(trail: PackedVector3Array, center: Vector3) -> void:
 			trail_img.set_pixel(ix, iz, Color(1, 0, 0, 1))
 	trail_tex.update(trail_img)
 	snow_patch_mat.set_shader_parameter("trail_origin", trail_origin)
-
 
 func _sample_surface_y(wx: float, wz: float) -> float:
 	if baked_heights.is_empty() or baked_grid_w < 2:
@@ -900,7 +961,6 @@ func _sample_surface_y(wx: float, wz: float) -> float:
 	if tx + tz <= 1.0:
 		return h00 + tx * (h10 - h00) + tz * (h01 - h00)
 	return h11 + (1.0 - tx) * (h01 - h11) + (1.0 - tz) * (h10 - h11)
-
 
 func get_terrain_sample_info(world_x: float, world_z: float) -> Dictionary:
 	var lx: float = world_x - terrain_offset.x
@@ -933,11 +993,10 @@ func get_terrain_sample_info(world_x: float, world_z: float) -> Dictionary:
 	if h0 <= -500.0:
 		return {"y": -999.0, "slope": 1.0, "valley": 0.0, "rock": 1.0, "normal": Vector3.UP, "is_road": false}
 	var hx: float = _sample_surface_y(lx + 4.0, lz) + terrain_offset.y
-	var hz: float = _sample_surface_y(lx, lz + 4.0) + terrain_offset.y
+	var hz: float = _sample_surface_y(lx, lz + 5.0) + terrain_offset.y
 	var nrm: Vector3 = Vector3(h0 - hx, 4.0, h0 - hz).normalized()
 	var slope: float = 1.0 - clampf(nrm.y, 0.0, 1.0)
 	return {"y": h0, "slope": slope, "valley": 0.0, "rock": smoothstep(0.20, 0.44, slope), "normal": nrm, "is_road": false}
-
 
 func _align_valley_under_zero(root: Node) -> void:
 	var mi := get_node_or_null("SeamlessTerrain") as Node3D
@@ -992,7 +1051,6 @@ func _align_valley_under_zero(root: Node) -> void:
 			cb2.velocity = Vector3.ZERO
 			cb2.floor_max_angle = deg_to_rad(95.0)
 
-
 func _bake_tileable_field(size: int, terms: Array, seed_off: int) -> PackedFloat32Array:
 	var out := PackedFloat32Array()
 	out.resize(size * size)
@@ -1014,7 +1072,6 @@ func _bake_tileable_field(size: int, terms: Array, seed_off: int) -> PackedFloat
 				v += sin((float(h[0]) * fx + float(h[1]) * fz) * inv + float(h[2])) * float(h[3])
 			out[z * size + x] = clampf(v / amp_sum * 0.5 + 0.5, 0.0, 1.0)
 	return out
-
 
 func _bake_detail_textures() -> void:
 	var macro_terms := [[1, 0, 1.0], [0, 1, 1.0], [2, 1, 0.72], [1, 2, 0.72], [3, 2, 0.46], [2, 3, 0.46], [5, 3, 0.24], [3, 5, 0.24]]
@@ -1042,7 +1099,6 @@ func _bake_detail_textures() -> void:
 			uimg.set_pixel(x, z, Color(u0[i2], u1[i2], u2[i2], u3[i2]))
 	micro_tex = ImageTexture.create_from_image(uimg)
 	print("=== РЕЛЬЕФ: детализация запечена ===")
-
 
 func _build_seamless_karamken() -> void:
 	map_size_meters = 61440.0
@@ -1427,7 +1483,6 @@ void fragment() {
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
 	print("=== РЕЛЬЕФ: кусков %d | гребни и кулуары запечены ===" % (cps * cps))
-
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
