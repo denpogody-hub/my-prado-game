@@ -20,18 +20,19 @@ extends Node3D
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
 @export_range(0.2, 3.0, 0.05) var far_wall_multiplier: float = 1.0
 @export var far_attempts: int = 900000
-# ПОРОГ ПОСАДКИ БЕЗ ЗЕЛЕНИ НА СНИМКЕ. НИЗКИЙ = ЛЕС НЕ ЛЕЗЕТ НА ГОЛЫЙ КАМЕНЬ.
-@export_range(0.0, 1.0, 0.02) var far_base_density: float = 0.08
+# ПОДПОРКА ПОСАДКИ БЕЗ ЗЕЛЕНИ. НОЛЬ = ЛЕС ТОЛЬКО ТАМ, ГДЕ ОН ЕСТЬ НА СНИМКЕ.
+@export_range(0.0, 1.0, 0.02) var far_base_density: float = 0.0
+# МИНИМАЛЬНАЯ УВЕРЕННОСТЬ ПО СНИМКУ. ВЫШЕ = СТРОЖЕ, ЛЕС ТОЛЬКО В ЯВНОЙ ТАЙГЕ.
+@export_range(0.02, 0.60, 0.02) var far_veg_min: float = 0.18
 @export_range(4.0, 20.0, 0.5) var far_tree_height: float = 12.0
 @export_range(1.0, 6.0, 0.1) var far_stlanik_height: float = 3.0
-# ОБЩАЯ ШИРИНА ДАЛЬНИХ ДЕРЕВЕЙ, КРУТИТСЯ НА ХОДУ
 @export_range(0.5, 2.0, 0.05) var far_width_scale: float = 1.0
 # ШАГ ПОСАДКИ В ДОЛЯХ ШИРИНЫ ДЕРЕВА: БЛИЖНЯЯ / СРЕДНЯЯ / ДАЛЬНЯЯ ПОЛОСА
 @export_range(0.8, 3.0, 0.05) var far_spacing_near: float = 1.25
 @export_range(0.8, 4.0, 0.05) var far_spacing_mid: float = 1.60
 @export_range(0.8, 5.0, 0.05) var far_spacing_far: float = 2.20
-# РАЗМЕР МАССИВОВ ЛЕСА В МЕТРАХ. БОЛЬШЕ = КРУПНЕЕ ПРОГАЛИНЫ.
-@export_range(200.0, 2000.0, 50.0) var far_clump_size: float = 700.0
+# РАЗРЕШЕНИЕ СНИМКА ДЛЯ ПОСАДКИ. БОЛЬШЕ = ТОЧНЕЕ ГРАНИЦЫ ЛЕСА, НО БОЛЬШЕ ПАМЯТИ.
+@export_range(1024, 4096, 512) var veg_sat_res: int = 3072
 
 const HEIGHTMAP_PATH := "res://Heightmap/60_332_151_244_11_2048_2048_16bit.png"
 const FAST_SAT_PATH := "res://terrain_data/karamken_hd_sat.jpg"
@@ -58,6 +59,12 @@ const INFO_TOTAL := 16384
 const INFO_FLOATS := 98304
 const BAKE_BUDGET_US := 4000
 
+# МАСКА ДОРОГ НА ВСЮ ДАЛЬНОСТЬ ЛЕСА, А НЕ ТОЛЬКО НА БЛИЖНИЙ КЭШ
+const ROAD_HALF := 6144.0
+const ROAD_STEP := 24.0
+const ROAD_DIM := 512
+const ROAD_TOTAL := 262144
+
 const FADE_SEC := 0.5
 const LEAD_METERS := 92.0
 const WALK_CONC := 2
@@ -66,10 +73,8 @@ const BURST_LEN := 2.5
 const TELEPORT_DIST := 55.0
 const FAR_REBUILD_DIST := 900.0
 
-# БАЗОВЫЕ ПРОПОРЦИИ БИЛБОРДА КАК В ВЫБОРКЕ
 const IMP_ASPECT_TREE := 0.44
 const IMP_ASPECT_BUSH := 1.5
-# ЗАМЕР РЕАЛЬНЫХ ГРАНИЦ ДЕРЕВА ВНУТРИ КАРТИНКИ
 const IMP_SCAN_SIDE := 256
 const IMP_ALPHA_CUT := 0.35
 const IMP_WHITE_CUT := 0.88
@@ -95,6 +100,13 @@ var info_road := PackedByteArray()
 var info_ready: bool = false
 var info_building: bool = false
 var info_built_seg: int = -1
+
+# СНИМОК ВЫСОКОГО РАЗРЕШЕНИЯ ТОЛЬКО ДЛЯ РЕШЕНИЯ, ГДЕ РАСТЁТ ЛЕС
+var veg_bytes := PackedByteArray()
+var veg_w: int = 0
+var veg_h: int = 0
+var road_mask := PackedByteArray()
+var road_ready: bool = false
 
 var trail_img: Image
 var trail_tex: ImageTexture
@@ -122,12 +134,9 @@ var far_ready: bool = false
 var far_bounds: float = 9000.0
 var far_tree_cap: int = 0
 var far_stlanik_cap: int = 0
-# РЕЗУЛЬТАТ ЗАМЕРА ИМПОСТОРОВ
 var imp_info_a: Dictionary = {}
 var imp_info_b: Dictionary = {}
 var imp_aspect_avg: float = IMP_ASPECT_TREE
-# ШУМ МАССИВОВ: ЛЕС ИДЁТ КУРТИНАМИ С ПРОГАЛИНАМИ, А НЕ РОВНЫМ КОВРОМ
-var far_clump_n: FastNoiseLite
 
 func _ready() -> void:
 	if Engine.is_editor_hint():
@@ -165,7 +174,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: лес куртинами, шаг от ширины дерева ===")
+	print("=== МИР КАРАМКЕНА: лес строго по снимку, без выдуманных прогалин ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -207,6 +216,7 @@ func _watch_and_bake() -> void:
 			last_sc = sc
 		if stable >= 20 and not info_building and sc != info_built_seg:
 			await _bake_info_cache(sc)
+			_bake_road_mask()
 			stable = 0
 			if not stream_on:
 				_stream_start()
@@ -330,7 +340,6 @@ func _make_unit_billboard() -> ArrayMesh:
 	m.custom_aabb = AABB(Vector3(-40.0, -40.0, -40.0), Vector3(80.0, 80.0, 80.0))
 	return m
 
-# ЗАМЕР: ГРАНИЦЫ НЕПРОЗРАЧНОГО ДЕРЕВА ВНУТРИ КАРТИНКИ
 func _measure_impostor(tex: Texture2D) -> Dictionary:
 	var out := {"rect": Vector4(0.0, 0.0, 1.0, 1.0), "aspect": 0.0}
 	if tex == null:
@@ -381,6 +390,127 @@ func _imp_corr(info: Dictionary, base_aspect: float) -> float:
 		return 1.0
 	return clampf(asp / base_aspect * far_width_scale, 0.15, 8.0)
 
+# СНИМОК ДЛЯ ПОСАДКИ: ОТДЕЛЬНАЯ КОПИЯ ВЫСОКОГО РАЗРЕШЕНИЯ
+func _bake_veg_satellite() -> void:
+	var path: String = FAST_SAT_PATH if ResourceLoader.exists(FAST_SAT_PATH) else FALLBACK_SAT_PATH
+	if not ResourceLoader.exists(path):
+		push_warning("ДАЛЬНИЙ ЛЕС: снимок не найден, посадка невозможна")
+		return
+	var t: Texture2D = load(path)
+	if t == null:
+		return
+	var img := t.get_image()
+	if img == null:
+		return
+	if img.is_compressed():
+		img.decompress()
+	var target: int = clampi(veg_sat_res, 512, 4096)
+	var native: int = maxi(img.get_width(), img.get_height())
+	target = mini(target, native)
+	img.resize(target, target, Image.INTERPOLATE_LANCZOS)
+	img.convert(Image.FORMAT_RGBA8)
+	veg_bytes = img.get_data()
+	veg_w = img.get_width()
+	veg_h = img.get_height()
+	print("=== ДАЛЬНИЙ ЛЕС: снимок посадки %d x %d | %.1f м на пиксель ===" % [
+		veg_w, veg_h, map_size_meters / float(maxi(1, veg_w))])
+
+# МАСКА ДОРОГ: РЕАЛЬНАЯ ГЕОМЕТРИЯ ПУТЕЙ НА ВСЮ ДАЛЬНОСТЬ
+func _bake_road_mask() -> void:
+	var m := PackedByteArray()
+	m.resize(ROAD_TOTAL)
+	var seg_count: int = 0
+	if paths_manager and is_instance_valid(paths_manager) and "cached_segments" in paths_manager:
+		var segs: Array = paths_manager.get("cached_segments")
+		if segs != null:
+			for seg_v in segs:
+				if not (seg_v is Dictionary):
+					continue
+				var seg: Dictionary = seg_v
+				var a: Vector2 = seg.get("a", Vector2.ZERO)
+				var b: Vector2 = seg.get("b", Vector2.ZERO)
+				var hw: float = float(seg.get("half_w", 6.0)) + 9.0
+				var seg_len: float = a.distance_to(b)
+				var steps: int = maxi(1, int(ceilf(seg_len / (ROAD_STEP * 0.5))))
+				var pad: int = int(ceilf(hw / ROAD_STEP)) + 1
+				seg_count += 1
+				for s in range(steps + 1):
+					var p: Vector2 = a.lerp(b, float(s) / float(steps))
+					var cx: int = int((p.x + ROAD_HALF) / ROAD_STEP)
+					var cz: int = int((p.y + ROAD_HALF) / ROAD_STEP)
+					for dz in range(-pad, pad + 1):
+						for dx in range(-pad, pad + 1):
+							var gx: int = cx + dx
+							var gz: int = cz + dz
+							if gx < 0 or gx >= ROAD_DIM or gz < 0 or gz >= ROAD_DIM:
+								continue
+							var ccx: float = -ROAD_HALF + (float(gx) + 0.5) * ROAD_STEP
+							var ccz: float = -ROAD_HALF + (float(gz) + 0.5) * ROAD_STEP
+							var closest: Vector2 = Geometry2D.get_closest_point_to_segment(Vector2(ccx, ccz), a, b)
+							if Vector2(ccx, ccz).distance_to(closest) <= hw + ROAD_STEP * 0.72:
+								m[gz * ROAD_DIM + gx] = 1
+	road_mask = m
+	road_ready = true
+	print("=== ДАЛЬНИЙ ЛЕС: маска дорог готова | отрезков %d | радиус %.0f м ===" % [seg_count, ROAD_HALF])
+
+# КЛАССИФИКАЦИЯ ПОВЕРХНОСТИ ПО ЦВЕТУ СНИМКА.
+# ВОДА, СНЕГ, ГОЛЫЙ КАМЕНЬ, ОСЫПЬ, ПЕСОК, ПОСТРОЙКИ -> ЛЕСА НЕТ.
+# ТЁМНАЯ ЗЕЛЕНАЯ КРОНА -> ЛЕС ЕСТЬ, ТЕМ ГУЩЕ, ЧЕМ ТЕМНЕЕ.
+func _classify_forest(r: float, g: float, b: float) -> float:
+	var mx: float = maxf(r, maxf(g, b))
+	var mn: float = minf(r, minf(g, b))
+	var luma: float = r * 0.299 + g * 0.587 + b * 0.114
+	var sat: float = (mx - mn) / maxf(mx, 0.001)
+	var green_excess: float = (g - r) / maxf(g, 0.001)
+	# ВОДА: СИНИЙ ПРЕОБЛАДАЕТ, ЗЕЛЕНИ НАД КРАСНЫМ МАЛО
+	if b > g * 1.12 and green_excess < 0.10:
+		return 0.0
+	# СНЕГ И ЛЁД: ОЧЕНЬ СВЕТЛО И ПОЧТИ БЕЗ ЦВЕТА
+	if luma > 0.70 and sat < 0.20:
+		return 0.0
+	# ГОЛЫЙ КАМЕНЬ, ОСЫПЬ, ГАЛЬКА, ПЕСОК, КРЫШИ: ЦВЕТА НЕТ
+	if sat < 0.13:
+		return 0.0
+	if luma > 0.52 and sat < 0.26:
+		return 0.0
+	# ЛЕС: ЗЕЛЁНЫЙ КАНАЛ ВЫШЕ КРАСНОГО, СИНИЙ НЕ ЗАДАВЛИВАЕТ ЗЕЛЕНЬ
+	if green_excess < 0.06:
+		return 0.0
+	if b > g * 1.20:
+		return 0.0
+	var dark: float = 1.0 - smoothstep(0.16, 0.48, luma)
+	return clampf(green_excess * 3.2, 0.0, 1.0) * dark
+
+# БИЛИНЕЙНАЯ ВЫБОРКА СНИМКА: ГРАНИЦЫ ЛЕСА ПЛАВНЫЕ, НЕ КВАДРАТАМИ ПО 30 М
+func _veg_at(lx: float, lz: float, bytes: PackedByteArray, w: int, h: int) -> float:
+	if w <= 1 or h <= 1 or bytes.is_empty():
+		return 0.0
+	var half: float = map_size_meters * 0.5
+	var fx: float = clampf((lx + half) / map_size_meters, 0.0, 1.0) * float(w - 1)
+	var fy: float = clampf((lz + half) / map_size_meters, 0.0, 1.0) * float(h - 1)
+	var x0: int = clampi(int(fx), 0, w - 1)
+	var y0: int = clampi(int(fy), 0, h - 1)
+	var x1: int = mini(x0 + 1, w - 1)
+	var y1: int = mini(y0 + 1, h - 1)
+	var tx: float = fx - float(x0)
+	var ty: float = fy - float(y0)
+	var i00: int = (y0 * w + x0) * 4
+	var i10: int = (y0 * w + x1) * 4
+	var i01: int = (y1 * w + x0) * 4
+	var i11: int = (y1 * w + x1) * 4
+	if i00 < 0 or i11 + 2 >= bytes.size():
+		return 0.0
+	var r: float = lerpf(
+		lerpf(float(bytes[i00]), float(bytes[i10]), tx),
+		lerpf(float(bytes[i01]), float(bytes[i11]), tx), ty) / 255.0
+	var g: float = lerpf(
+		lerpf(float(bytes[i00 + 1]), float(bytes[i10 + 1]), tx),
+		lerpf(float(bytes[i01 + 1]), float(bytes[i11 + 1]), tx), ty) / 255.0
+	var b: float = lerpf(
+		lerpf(float(bytes[i00 + 2]), float(bytes[i10 + 2]), tx),
+		lerpf(float(bytes[i01 + 2]), float(bytes[i11 + 2]), tx), ty) / 255.0
+	return _classify_forest(r, g, b)
+
 func _far_shader(tex_a: Texture2D, tex_b: Texture2D, fade_in_a: float, fade_in_b: float, fade_out: float, base_aspect: float) -> ShaderMaterial:
 	var sh := Shader.new()
 	sh.code = """
@@ -394,7 +524,6 @@ uniform float fade_in_b = 260.0;
 uniform float fade_out = 5000.0;
 uniform bool is_winter = false;
 uniform vec3 haze_col : source_color = vec3(0.55, 0.61, 0.68);
-// КАДР ДЕРЕВА ВНУТРИ КАРТИНКИ И ПОПРАВКА ШИРИНЫ
 uniform vec4 rect_a = vec4(0.0, 0.0, 1.0, 1.0);
 uniform vec4 rect_b = vec4(0.0, 0.0, 1.0, 1.0);
 uniform float corr_a = 1.0;
@@ -490,14 +619,7 @@ func _build_far_forest_nodes() -> void:
 	print("=== ИМПОСТОРЫ: A кадр %s пропорции %.2f | B кадр %s пропорции %.2f ===" % [
 		str(imp_info_a.get("rect", Vector4())), aa, str(imp_info_b.get("rect", Vector4())), ab])
 
-	# ШУМ МАССИВОВ ЛЕСА: КУРТИНЫ И ПРОГАЛИНЫ ВМЕСТО РОВНОГО КОВРА
-	far_clump_n = FastNoiseLite.new()
-	far_clump_n.seed = 615203
-	far_clump_n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
-	far_clump_n.fractal_type = FastNoiseLite.FRACTAL_FBM
-	far_clump_n.fractal_octaves = 3
-	far_clump_n.fractal_gain = 0.5
-	far_clump_n.frequency = 1.0 / maxf(120.0, far_clump_size)
+	_bake_veg_satellite()
 
 	var radius: float = far_forest_km * 1000.0
 	far_bounds = radius * 2.2 + 2000.0
@@ -540,6 +662,8 @@ func _far_rebuild() -> void:
 		return
 	if not tracked_player or not is_instance_valid(tracked_player):
 		return
+	if veg_bytes.is_empty():
+		return
 	far_building = true
 	far_center = tracked_player.global_position
 	far_done.clear()
@@ -551,8 +675,7 @@ func _far_rebuild() -> void:
 	WorkerThreadPool.add_task(func() -> void:
 		_far_sample(center, radius * 0.85, int(attempts * 0.75), false))
 
-# КВОТЫ ПО ПЛОЩАДИ ПОЛОС И ШАГУ ПОСАДКИ ОТ ШИРИНЫ ДЕРЕВА.
-# РАНЬШЕ БЛИЖНЯЯ ПОЛОСА ПОЛУЧАЛА 58% ДЕРЕВЕЙ НА 5.6% ПЛОЩАДИ — ОТСЮДА КОВЁР.
+# КВОТЫ ПО ПЛОЩАДИ ПОЛОС И ШАГУ ОТ ШИРИНЫ ДЕРЕВА
 func _band_quotas(cap: int, b_in: float, b0: float, b1: float, b2: float, tree_w: float) -> Array[int]:
 	var a0: float = PI * maxf(1.0, b0 * b0 - b_in * b_in)
 	var a1: float = PI * maxf(1.0, b1 * b1 - b0 * b0)
@@ -578,7 +701,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	var b2_out: float = radius
 	var base_h: float = far_tree_height if want_trees else far_stlanik_height
 	var aspect: float = IMP_ASPECT_TREE if want_trees else IMP_ASPECT_BUSH
-	# НАСТОЯЩАЯ ШИРИНА ДЕРЕВА ПОСЛЕ ПОПРАВКИ ПРОПОРЦИЙ
 	var tree_w: float = base_h * imp_aspect_avg * far_width_scale
 	var quota: Array[int] = _band_quotas(cap, b0_in, b0_out, b1_out, b2_out, tree_w)
 	var placed: Array[int] = [0, 0, 0]
@@ -597,11 +719,22 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	var oy: float = terrain_offset.y
 	var cache: PackedFloat32Array = info_cache
 	var road: PackedByteArray = info_road
+	var rmask: PackedByteArray = road_mask
+	var rmask_ok: bool = rmask.size() == ROAD_TOTAL
+	var vbytes: PackedByteArray = veg_bytes
+	var vw: int = veg_w
+	var vh: int = veg_h
 	var cache_ok: bool = cache.size() == INFO_FLOATS and road.size() == INFO_TOTAL
 	var max_alt: float = 860.0 if want_trees else 1100.0
-	var max_slope: float = 0.46 if want_trees else 0.56
+	# КРУТИЗНА: ЛЕС НЕ РАСТЁТ НА СКАЛЕ. БЫЛО 0.46 (57 ГРАДУСОВ), СТАЛО 0.30 (30)
+	var max_slope: float = 0.30 if want_trees else 0.44
 	var floor_d: float = far_base_density
-	var clump_n: FastNoiseLite = far_clump_n
+	var veg_min: float = far_veg_min
+	var rej_photo: int = 0
+	var rej_road: int = 0
+	var rej_slope: int = 0
+	var rej_alt: int = 0
+	var rej_water: int = 0
 
 	for _i in range(attempts):
 		if accepted >= cap:
@@ -624,29 +757,24 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 		if maxf(absf(lx), absf(lz)) > safe:
 			continue
 
-		var gy: float = _sample_surface_y(lx, lz) + oy
-		if gy <= -400.0 or gy > max_alt:
+		# ГЛАВНЫЙ ФИЛЬТР: СНЯТОК РЕШАЕТ, ЕСТЬ ЗДЕСЬ ЛЕС ИЛИ НЕТ
+		var veg: float = _veg_at(lx, lz, vbytes, vw, vh)
+		if veg < veg_min:
+			rej_photo += 1
 			continue
 
-		var veg: float = 0.0
-		if sat_w > 0 and sat_h > 0:
-			var u: float = clampf((lx + half) / map_size_meters, 0.0, 0.999)
-			var v: float = clampf((lz + half) / map_size_meters, 0.0, 0.999)
-			var bi: int = (int(v * float(sat_h)) * sat_w + int(u * float(sat_w))) * 4
-			if bi >= 0 and bi + 2 < sat_bytes.size():
-				var cr: float = float(sat_bytes[bi]) / 255.0
-				var cg: float = float(sat_bytes[bi + 1]) / 255.0
-				var cb: float = float(sat_bytes[bi + 2]) / 255.0
-				veg = clampf((cg - minf(cr, cb)) * 4.0, 0.0, 1.0)
+		# ДОРОГА: РЕАЛЬНАЯ ГЕОМЕТРИЯ ПУТЕЙ, НА ВСЮ ДАЛЬНОСТЬ
+		if rmask_ok:
+			var rgx: int = int((wx + ROAD_HALF) / ROAD_STEP)
+			var rgz: int = int((wz + ROAD_HALF) / ROAD_STEP)
+			if rgx >= 0 and rgx < ROAD_DIM and rgz >= 0 and rgz < ROAD_DIM:
+				if rmask[rgz * ROAD_DIM + rgx] != 0:
+					rej_road += 1
+					continue
 
-		# КУРТИНЫ: ЛЕС МАССИВАМИ С ПРОГАЛИНАМИ
-		var clump: float = 1.0
-		if clump_n != null:
-			clump = smoothstep(-0.22, 0.38, clump_n.get_noise_2d(wx, wz))
-		# ПЛАВНЫЙ ВЫХОД К ГРАНИЦЕ ЛЕСА ВМЕСТО РЕЗКОГО ОБРЫВА
-		var alt_fade: float = 1.0 - smoothstep(max_alt * 0.70, max_alt, gy)
-		var chance: float = clampf(floor_d + (1.0 - floor_d) * veg, 0.0, 1.0) * clump * alt_fade
-		if rng.randf() > chance:
+		var gy: float = _sample_surface_y(lx, lz) + oy
+		if gy <= -400.0 or gy > max_alt:
+			rej_alt += 1
 			continue
 
 		var slope: float = 0.0
@@ -655,6 +783,7 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 			var gz: int = clampi(int((wz + INFO_HALF) / INFO_STEP), 0, INFO_DIM - 1)
 			var cell: int = gz * INFO_DIM + gx
 			if road[cell] != 0:
+				rej_road += 1
 				continue
 			slope = cache[cell * 6 + 0]
 		else:
@@ -662,10 +791,18 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 			var hz2: float = _sample_surface_y(lx, lz + 5.0) + oy
 			slope = 1.0 - clampf(Vector3(gy - hx2, 5.0, gy - hz2).normalized().y, 0.0, 1.0)
 		if slope > max_slope:
+			rej_slope += 1
 			continue
 		if lakes_manager and is_instance_valid(lakes_manager):
-			if bool(lakes_manager.call("is_point_in_lake", wx, wz, 8.0)):
+			if bool(lakes_manager.call("is_point_in_lake", wx, wz, 10.0)):
+				rej_water += 1
 				continue
+
+		# ГУСТОТА ОТ УВЕРЕННОСТИ СНИМКА. НИКАКОГО ВЫДУМАННОГО ШУМА.
+		var alt_fade: float = 1.0 - smoothstep(max_alt * 0.80, max_alt, gy)
+		var chance: float = clampf(floor_d + (1.0 - floor_d) * veg, 0.0, 1.0) * alt_fade
+		if rng.randf() > chance:
+			continue
 
 		var sc: float = rng.randf_range(0.80, 1.30)
 		var h: float = base_h * sc
@@ -678,7 +815,12 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 		placed[band] += 1
 
 	far_mutex.lock()
-	far_done.append({"trees": want_trees, "buf": buf, "count": accepted, "step": tree_w * far_spacing_near})
+	far_done.append({
+		"trees": want_trees, "buf": buf, "count": accepted,
+		"step": tree_w * far_spacing_near,
+		"photo": rej_photo, "road": rej_road, "slope": rej_slope,
+		"alt": rej_alt, "water": rej_water
+	})
 	far_mutex.unlock()
 
 func _far_flush() -> void:
@@ -706,8 +848,12 @@ func _far_flush() -> void:
 		mmi.multimesh.buffer = trimmed
 		_far_no_cull(mmi)
 		mmi.visible = true
-		print("=== ДАЛЬНИЙ ЛЕС: %s %d шт | шаг посадки %.1f м | 1 вызов ===" % [
+		print("=== ДАЛЬНИЙ ЛЕС: %s %d шт | шаг %.1f м | 1 вызов ===" % [
 			"лиственница" if want_trees else "стланик", cnt, float(j.get("step", 0.0))])
+		print("=== ОТСЕВ %s: снимок %d | дорога %d | крутизна %d | высота %d | вода %d ===" % [
+			"лиственница" if want_trees else "стланик",
+			int(j.get("photo", 0)), int(j.get("road", 0)), int(j.get("slope", 0)),
+			int(j.get("alt", 0)), int(j.get("water", 0))])
 	far_ready = true
 	far_building = false
 
