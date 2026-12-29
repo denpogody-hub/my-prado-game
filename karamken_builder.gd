@@ -7,17 +7,18 @@ extends Node3D
 		if val:
 			_build_seamless_karamken()
 
-# РАЗМЕР МИРА ПО ГЕОГРАФИИ ТАЙЛА: zoom 11 на широте 60.332 = 9687 М.
-# РАНЬШЕ СТОЯЛО 61440 И РЕЛЬЕФ РАСТЯГИВАЛСЯ В 6.3 РАЗА -> ВСЕ СОПКИ ОДИНАКОВЫЕ.
+# ТАЙЛ zoom 11 НА ШИРОТЕ 60.332 = 9687 М НА ЗЕМЛЕ. БОЛЬШЕ = РАСТЯНУТЫЙ РЕЛЬЕФ.
 @export_range(2000.0, 65000.0, 100.0) var map_size_meters: float = 9687.0
-# РЕАЛЬНЫЙ ПЕРЕПАД ВЫСОТ ВНУТРИ ТАЙЛА. КОД САМ ИЗМЕРИТ КАРТУ И РАСТЯНЕТ НА ЭТОТ ПЕРЕПАД.
 @export_range(100.0, 3000.0, 10.0) var height_span_m: float = 1000.0
-@export_range(256, 2048, 128) var mesh_resolution: int = 768
-@export_range(0, 6, 1) var slope_smoothing_passes: int = 1
+# 1024 ПРИ 9687 М = 9.5 М НА ВЕРШИНУ. МЕЛЬЧЕ ГРЕБНИ НЕ ВЫЖИВАЮТ.
+@export_range(256, 2048, 128) var mesh_resolution: int = 1024
+# СГЛАЖИВАНИЕ СТИРАЕТ РЕАЛЬНЫЕ ГРЕБНИ. НОЛЬ = КАК В КАРТЕ.
+@export_range(0, 6, 1) var slope_smoothing_passes: int = 0
 @export var terrain_chunks_per_side: int = 16
-# ШУМ ТОЛЬКО КАК ШЕРОХОВАТОСТЬ ПОВЕРХ РЕАЛЬНОГО РЕЛЬЕФА, НЕ КАК ВЫДУМАННЫЕ ГОРЫ
-@export_range(0.0, 60.0, 1.0) var ridge_relief_m: float = 8.0
-@export_range(0.0, 40.0, 1.0) var couloir_depth_m: float = 5.0
+@export_range(0.0, 60.0, 1.0) var ridge_relief_m: float = 6.0
+@export_range(0.0, 40.0, 1.0) var couloir_depth_m: float = 4.0
+# ЧИТАТЬ PNG НАПРЯМУЮ КАК 16 БИТ. GODOT ИНАЧЕ РЕЖЕТ ДО 8 БИТ И ДЕЛАЕТ ТЕРРАСЫ.
+@export var read_png_16bit: bool = true
 
 @export var far_forest_enabled: bool = true
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
@@ -148,7 +149,6 @@ func _ready() -> void:
 	if not root:
 		return
 	position = Vector3.ZERO
-	# ПРИНУДИТЕЛЬНЫЕ ПЕРЕЗАПИСИ УБРАНЫ: ЗНАЧЕНИЯ ИЗ ИНСПЕКТОРА ТЕПЕРЬ РАБОТАЮТ
 	for cam: Camera3D in root.find_children("*", "Camera3D", true, false):
 		cam.far = 45000.0
 	for old_name in ["MeshInstance3D", "Terrain3D"]:
@@ -175,7 +175,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: масштаб по географии тайла, рельеф не растянут ===")
+	print("=== МИР КАРАМКЕНА: 16-битная карта читается напрямую ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -325,6 +325,143 @@ func invalidate_vegetation_cache() -> void:
 	info_built_seg = -1
 	far_ready = false
 
+# ================= ЧТЕНИЕ PNG НАПРЯМУЮ, 16 БИТ =================
+# ЗАГРУЗЧИК GODOT ПРЕВРАЩАЕТ 16-БИТНУЮ КАРТУ В FORMAT_L8 (8 БИТ).
+# ЭТО 244 УРОВНЯ ВМЕСТО 65536 -> СТУПЕНИ ПО 4 МЕТРА -> ТЕРРАСЫ И ОДИНАКОВЫЕ СОПКИ.
+# ЗДЕСЬ PNG РАЗБИРАЕТСЯ ВРУЧНУЮ: ЧАНКИ, ZLIB, СНЯТИЕ ФИЛЬТРОВ СТРОК.
+
+func _png_u32(b: PackedByteArray, o: int) -> int:
+	return (int(b[o]) << 24) | (int(b[o + 1]) << 16) | (int(b[o + 2]) << 8) | int(b[o + 3])
+
+func _load_height_png(path: String) -> Dictionary:
+	var out := {}
+	if not FileAccess.file_exists(path):
+		return out
+	var bytes := FileAccess.get_file_as_bytes(path)
+	if bytes.size() < 16:
+		return out
+	var sig := [137, 80, 78, 71, 13, 10, 26, 10]
+	for i in range(8):
+		if int(bytes[i]) != sig[i]:
+			return out
+	var w: int = 0
+	var h: int = 0
+	var depth: int = 0
+	var ctype: int = 0
+	var interlace: int = 0
+	var idat := PackedByteArray()
+	var pos: int = 8
+	while pos + 8 <= bytes.size():
+		var ln: int = _png_u32(bytes, pos)
+		var typ: String = String.chr(bytes[pos + 4]) + String.chr(bytes[pos + 5]) + String.chr(bytes[pos + 6]) + String.chr(bytes[pos + 7])
+		var ds: int = pos + 8
+		if ln < 0 or ds + ln > bytes.size():
+			break
+		if typ == "IHDR":
+			w = _png_u32(bytes, ds)
+			h = _png_u32(bytes, ds + 4)
+			depth = int(bytes[ds + 8])
+			ctype = int(bytes[ds + 9])
+			interlace = int(bytes[ds + 12])
+		elif typ == "IDAT":
+			idat.append_array(bytes.slice(ds, ds + ln))
+		elif typ == "IEND":
+			break
+		pos = ds + ln + 4
+	if w <= 0 or h <= 0 or idat.is_empty():
+		return out
+	if interlace != 0:
+		push_warning("КАРТА ВЫСОТ: Adam7 не поддерживается, беру загрузчик Godot")
+		return out
+	var channels: int = 0
+	match ctype:
+		0: channels = 1
+		2: channels = 3
+		4: channels = 2
+		6: channels = 4
+		_: channels = 0
+	if channels == 0 or (depth != 8 and depth != 16):
+		return out
+	var bps: int = depth / 8
+	var bpp: int = channels * bps
+	var stride: int = w * bpp
+	var expect: int = h * (1 + stride)
+	var raw := idat.decompress(expect, FileAccess.COMPRESSION_DEFLATE)
+	if raw.size() < expect:
+		push_warning("КАРТА ВЫСОТ: распаковка дала %d из %d байт" % [raw.size(), expect])
+		return out
+
+	var vals := PackedFloat32Array()
+	vals.resize(w * h)
+	var prev := PackedByteArray()
+	prev.resize(stride)
+	var cur := PackedByteArray()
+	cur.resize(stride)
+	var rp: int = 0
+	var denom: float = 65535.0 if depth == 16 else 255.0
+	for y in range(h):
+		var ft: int = int(raw[rp])
+		rp += 1
+		for i in range(stride):
+			var x: int = int(raw[rp + i])
+			var a: int = int(cur[i - bpp]) if i >= bpp else 0
+			var b: int = int(prev[i])
+			var c: int = int(prev[i - bpp]) if i >= bpp else 0
+			var v: int = x
+			match ft:
+				1:
+					v = x + a
+				2:
+					v = x + b
+				3:
+					v = x + ((a + b) >> 1)
+				4:
+					var pp: int = a + b - c
+					var pa: int = absi(pp - a)
+					var pb: int = absi(pp - b)
+					var pc: int = absi(pp - c)
+					var pr: int = c
+					if pa <= pb and pa <= pc:
+						pr = a
+					elif pb <= pc:
+						pr = b
+					v = x + pr
+			cur[i] = v & 0xFF
+		rp += stride
+		var row: int = y * w
+		if depth == 16:
+			for xi in range(w):
+				var o: int = xi * bpp
+				vals[row + xi] = float((int(cur[o]) << 8) | int(cur[o + 1])) / denom
+		else:
+			for xi in range(w):
+				vals[row + xi] = float(int(cur[xi * bpp])) / denom
+		var swap := prev
+		prev = cur
+		cur = swap
+
+	out["w"] = w
+	out["h"] = h
+	out["depth"] = depth
+	out["ctype"] = ctype
+	out["vals"] = vals
+	return out
+
+func _bilinear_src(vals: PackedFloat32Array, sw: int, sh: int, u: float, v: float) -> float:
+	var fx: float = clampf(u, 0.0, 1.0) * float(sw - 1)
+	var fy: float = clampf(v, 0.0, 1.0) * float(sh - 1)
+	var x0: int = clampi(int(fx), 0, sw - 1)
+	var y0: int = clampi(int(fy), 0, sh - 1)
+	var x1: int = mini(x0 + 1, sw - 1)
+	var y1: int = mini(y0 + 1, sh - 1)
+	var tx: float = fx - float(x0)
+	var ty: float = fy - float(y0)
+	var r0: int = y0 * sw
+	var r1: int = y1 * sw
+	return lerpf(
+		lerpf(vals[r0 + x0], vals[r0 + x1], tx),
+		lerpf(vals[r1 + x0], vals[r1 + x1], tx), ty)
+
 # ================= ДАЛЬНИЙ ЛЕС =================
 
 func _make_unit_billboard() -> ArrayMesh:
@@ -394,7 +531,6 @@ func _imp_corr(info: Dictionary, base_aspect: float) -> float:
 func _bake_veg_satellite() -> void:
 	var path: String = FAST_SAT_PATH if ResourceLoader.exists(FAST_SAT_PATH) else FALLBACK_SAT_PATH
 	if not ResourceLoader.exists(path):
-		push_warning("ДАЛЬНИЙ ЛЕС: снимок не найден, посадка невозможна")
 		return
 	var t: Texture2D = load(path)
 	if t == null:
@@ -405,14 +541,13 @@ func _bake_veg_satellite() -> void:
 	if img.is_compressed():
 		img.decompress()
 	var target: int = clampi(veg_sat_res, 512, 4096)
-	var native: int = maxi(img.get_width(), img.get_height())
-	target = mini(target, native)
+	target = mini(target, maxi(img.get_width(), img.get_height()))
 	img.resize(target, target, Image.INTERPOLATE_LANCZOS)
 	img.convert(Image.FORMAT_RGBA8)
 	veg_bytes = img.get_data()
 	veg_w = img.get_width()
 	veg_h = img.get_height()
-	print("=== ДАЛЬНИЙ ЛЕС: снимок посадки %d x %d | %.1f м на пиксель ===" % [
+	print("=== ДАЛЬНИЙ ЛЕС: снимок %d x %d | %.1f м на пиксель ===" % [
 		veg_w, veg_h, map_size_meters / float(maxi(1, veg_w))])
 
 func _bake_road_mask() -> void:
@@ -491,15 +626,9 @@ func _veg_at(lx: float, lz: float, bytes: PackedByteArray, w: int, h: int) -> fl
 	var i11: int = (y1 * w + x1) * 4
 	if i00 < 0 or i11 + 2 >= bytes.size():
 		return 0.0
-	var r: float = lerpf(
-		lerpf(float(bytes[i00]), float(bytes[i10]), tx),
-		lerpf(float(bytes[i01]), float(bytes[i11]), tx), ty) / 255.0
-	var g: float = lerpf(
-		lerpf(float(bytes[i00 + 1]), float(bytes[i10 + 1]), tx),
-		lerpf(float(bytes[i01 + 1]), float(bytes[i11 + 1]), tx), ty) / 255.0
-	var b: float = lerpf(
-		lerpf(float(bytes[i00 + 2]), float(bytes[i10 + 2]), tx),
-		lerpf(float(bytes[i01 + 2]), float(bytes[i11 + 2]), tx), ty) / 255.0
+	var r: float = lerpf(lerpf(float(bytes[i00]), float(bytes[i10]), tx), lerpf(float(bytes[i01]), float(bytes[i11]), tx), ty) / 255.0
+	var g: float = lerpf(lerpf(float(bytes[i00 + 1]), float(bytes[i10 + 1]), tx), lerpf(float(bytes[i01 + 1]), float(bytes[i11 + 1]), tx), ty) / 255.0
+	var b: float = lerpf(lerpf(float(bytes[i00 + 2]), float(bytes[i10 + 2]), tx), lerpf(float(bytes[i01 + 2]), float(bytes[i11 + 2]), tx), ty) / 255.0
 	return _classify_forest(r, g, b)
 
 func _far_shader(tex_a: Texture2D, tex_b: Texture2D, fade_in_a: float, fade_in_b: float, fade_out: float, base_aspect: float) -> ShaderMaterial:
@@ -591,7 +720,6 @@ func _far_no_cull(mmi: MultiMeshInstance3D) -> void:
 		mmi.multimesh.set("custom_aabb", mmi.custom_aabb)
 
 func _far_radius() -> float:
-	# ЛЕС НЕ МОЖЕТ БЫТЬ ШИРЕ КАРТЫ
 	return minf(far_forest_km * 1000.0, map_size_meters * 0.46)
 
 func _build_far_forest_nodes() -> void:
@@ -613,17 +741,12 @@ func _build_far_forest_nodes() -> void:
 		imp_aspect_avg = ab
 	else:
 		imp_aspect_avg = IMP_ASPECT_TREE
-	print("=== ИМПОСТОРЫ: A пропорции %.2f | B пропорции %.2f ===" % [aa, ab])
-
 	_bake_veg_satellite()
-
 	var radius: float = _far_radius()
 	far_bounds = radius * 2.2 + 2000.0
-	var k: float = far_wall_multiplier
-	# КОЛИЧЕСТВО ПО ПЛОЩАДИ, А НЕ ФИКСИРОВАННОЕ: ИНАЧЕ НА МАЛОЙ КАРТЕ БУДЕТ КОВЁР
 	var area_scale: float = clampf((radius * radius) / (5000.0 * 5000.0), 0.05, 4.0)
-	far_tree_cap = int(330000 * k * area_scale)
-	far_stlanik_cap = int(190000 * k * area_scale)
+	far_tree_cap = int(330000 * far_wall_multiplier * area_scale)
+	far_stlanik_cap = int(190000 * far_wall_multiplier * area_scale)
 
 	var mm_t := MultiMesh.new()
 	mm_t.transform_format = MultiMesh.TRANSFORM_3D
@@ -703,7 +826,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	var placed: Array[int] = [0, 0, 0]
 	var lo: Array[float] = [b0_in, b0_out, b1_out]
 	var hi: Array[float] = [b0_out, b1_out, b2_out]
-
 	var buf := PackedFloat32Array()
 	buf.resize(cap * 12)
 	var rng := RandomNumberGenerator.new()
@@ -722,7 +844,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	var vw: int = veg_w
 	var vh: int = veg_h
 	var cache_ok: bool = cache.size() == INFO_FLOATS and road.size() == INFO_TOTAL
-	# ГРАНИЦА ЛЕСА ПО ДОЛЕ ПЕРЕПАДА, А НЕ ПО ЗАШИТЫМ МЕТРАМ
 	var max_alt: float = height_span_m * (0.62 if want_trees else 0.80)
 	var max_slope: float = 0.30 if want_trees else 0.44
 	var floor_d: float = far_base_density
@@ -753,12 +874,10 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 		var lz: float = wz - oz
 		if maxf(absf(lx), absf(lz)) > safe:
 			continue
-
 		var veg: float = _veg_at(lx, lz, vbytes, vw, vh)
 		if veg < veg_min:
 			rej_photo += 1
 			continue
-
 		if rmask_ok:
 			var rgx: int = int((wx + ROAD_HALF) / ROAD_STEP)
 			var rgz: int = int((wz + ROAD_HALF) / ROAD_STEP)
@@ -766,12 +885,10 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 				if rmask[rgz * ROAD_DIM + rgx] != 0:
 					rej_road += 1
 					continue
-
 		var gy: float = _sample_surface_y(lx, lz) + oy
 		if gy <= -400.0 or gy > max_alt:
 			rej_alt += 1
 			continue
-
 		var slope: float = 0.0
 		if cache_ok and absf(wx) < INFO_HALF and absf(wz) < INFO_HALF:
 			var gx: int = clampi(int((wx + INFO_HALF) / INFO_STEP), 0, INFO_DIM - 1)
@@ -792,12 +909,10 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 			if bool(lakes_manager.call("is_point_in_lake", wx, wz, 10.0)):
 				rej_water += 1
 				continue
-
 		var alt_fade: float = 1.0 - smoothstep(max_alt * 0.80, max_alt, gy)
 		var chance: float = clampf(floor_d + (1.0 - floor_d) * veg, 0.0, 1.0) * alt_fade
 		if rng.randf() > chance:
 			continue
-
 		var sc: float = rng.randf_range(0.80, 1.30)
 		var h: float = base_h * sc
 		var w: float = h * aspect
@@ -844,10 +959,6 @@ func _far_flush() -> void:
 		mmi.visible = true
 		print("=== ДАЛЬНИЙ ЛЕС: %s %d шт | шаг %.1f м ===" % [
 			"лиственница" if want_trees else "стланик", cnt, float(j.get("step", 0.0))])
-		print("=== ОТСЕВ %s: снимок %d | дорога %d | крутизна %d | высота %d | вода %d ===" % [
-			"лиственница" if want_trees else "стланик",
-			int(j.get("photo", 0)), int(j.get("road", 0)), int(j.get("slope", 0)),
-			int(j.get("alt", 0)), int(j.get("water", 0))])
 	far_ready = true
 	far_building = false
 
@@ -1347,51 +1458,71 @@ func _bake_detail_textures() -> void:
 
 func _build_seamless_karamken() -> void:
 	var res: int = clampi(mesh_resolution, 128, 2048)
-	var h_tex: Texture2D = load(HEIGHTMAP_PATH)
-	if not h_tex:
-		push_error("Не найден файл высот: " + HEIGHTMAP_PATH)
-		return
-	var h_img: Image = h_tex.get_image()
-	if h_img.is_compressed():
-		h_img.decompress()
-	var native_w: int = h_img.get_width()
-	var native_h: int = h_img.get_height()
 	var grid_w: int = res + 1
 	baked_grid_w = grid_w
+	var raw_h := PackedFloat32Array()
+	raw_h.resize(grid_w * grid_w)
 
-	# ЗАМЕР РЕАЛЬНОГО ДИАПАЗОНА КАРТЫ ДО РЕСАЙЗА.
-	# БЕЗ НЕГО ВЫСОТЫ МОГУТ БЫТЬ СПЛЮЩЕНЫ В ЕДИНИЦЫ МЕТРОВ.
-	var probe := h_img.duplicate()
-	if maxi(native_w, native_h) > 512:
-		probe.resize(512, 512, Image.INTERPOLATE_BILINEAR)
+	# ПУТЬ 1: PNG НАПРЯМУЮ, ПОЛНЫЕ 16 БИТ
+	var src := {}
+	if read_png_16bit:
+		src = _load_height_png(HEIGHTMAP_PATH)
+	var used_direct: bool = not src.is_empty()
 	var lo: float = 1.0
 	var hi: float = 0.0
 	var levels := {}
-	for py in range(probe.get_height()):
-		for px in range(probe.get_width()):
-			var r: float = probe.get_pixel(px, py).r
-			lo = minf(lo, r)
-			hi = maxf(hi, r)
-			if levels.size() < 4096:
-				levels[int(roundf(r * 65535.0))] = true
+	if used_direct:
+		var vals: PackedFloat32Array = src["vals"]
+		var sw: int = int(src["w"])
+		var sh: int = int(src["h"])
+		for sv in vals:
+			lo = minf(lo, sv)
+			hi = maxf(hi, sv)
+			if levels.size() < 70000:
+				levels[int(roundf(sv * 65535.0))] = true
+		var span0: float = maxf(0.000001, hi - lo)
+		for z in range(grid_w):
+			var v: float = float(z) / float(res)
+			for x in range(grid_w):
+				var u: float = float(x) / float(res)
+				var r: float = _bilinear_src(vals, sw, sh, u, v)
+				raw_h[z * grid_w + x] = clampf((r - lo) / span0, 0.0, 1.0) * height_span_m
+		print("=== КАРТА ВЫСОТ: PNG НАПРЯМУЮ %dx%d | %d бит | уровней %d | диапазон %.5f..%.5f ===" % [
+			sw, sh, int(src["depth"]), levels.size(), lo, hi])
+	else:
+		var h_tex: Texture2D = load(HEIGHTMAP_PATH)
+		if not h_tex:
+			push_error("Не найден файл высот: " + HEIGHTMAP_PATH)
+			return
+		var h_img: Image = h_tex.get_image()
+		if h_img.is_compressed():
+			h_img.decompress()
+		var probe := h_img.duplicate()
+		if maxi(probe.get_width(), probe.get_height()) > 512:
+			probe.resize(512, 512, Image.INTERPOLATE_BILINEAR)
+		for py in range(probe.get_height()):
+			for px in range(probe.get_width()):
+				var r: float = probe.get_pixel(px, py).r
+				lo = minf(lo, r)
+				hi = maxf(hi, r)
+				if levels.size() < 70000:
+					levels[int(roundf(r * 65535.0))] = true
+		h_img.resize(grid_w, grid_w, Image.INTERPOLATE_CUBIC)
+		var span1: float = maxf(0.000001, hi - lo)
+		for z in range(grid_w):
+			for x in range(grid_w):
+				var r: float = h_img.get_pixel(x, z).r
+				raw_h[z * grid_w + x] = clampf((r - lo) / span1, 0.0, 1.0) * height_span_m
+		print("=== КАРТА ВЫСОТ: ЧЕРЕЗ GODOT, формат %d | уровней %d | ТОЧНОСТЬ ПОТЕРЯНА ===" % [
+			h_img.get_format(), levels.size()])
+
 	height_lo = lo
 	height_hi = hi
-	var span_raw: float = maxf(0.00001, hi - lo)
-	print("=== КАРТА ВЫСОТ: %dx%d | формат %d | диапазон %.5f..%.5f | уровней %d ===" % [
-		native_w, native_h, h_img.get_format(), lo, hi, levels.size()])
-	print("=== МАСШТАБ: мир %.0f м | %.1f м на вершину | перепад %.0f м ===" % [
-		map_size_meters, map_size_meters / float(res), height_span_m])
-
-	h_img.resize(grid_w, grid_w, Image.INTERPOLATE_CUBIC)
-	var raw_h := PackedFloat32Array()
-	raw_h.resize(grid_w * grid_w)
-	for z in range(grid_w):
-		for x in range(grid_w):
-			var r: float = h_img.get_pixel(x, z).r
-			# НОРМАЛИЗАЦИЯ: РЕАЛЬНЫЙ ДИАПАЗОН РАСТЯГИВАЕТСЯ НА ЗАДАННЫЙ ПЕРЕПАД
-			raw_h[z * grid_w + x] = clampf((r - lo) / span_raw, 0.0, 1.0) * height_span_m
 	var step: float = map_size_meters / float(res)
 	var half: float = map_size_meters * 0.5
+	print("=== МАСШТАБ: мир %.0f м | %.1f м на вершину | перепад %.0f м | шаг высоты %.3f м ===" % [
+		map_size_meters, step, height_span_m, height_span_m / float(maxi(1, levels.size()))])
+
 	var passes: int = clampi(slope_smoothing_passes, 0, 3)
 	for _pass in range(passes):
 		var smooth_h := raw_h.duplicate()
@@ -1405,7 +1536,6 @@ func _build_seamless_karamken() -> void:
 				) / 16.0
 		raw_h = smooth_h
 
-	# ШУМ — ТОЛЬКО ШЕРОХОВАТОСТЬ._AMPLITUDE В РАЗЫ МЕНЬШЕ РЕАЛЬНОГО РЕЛЬЕФА.
 	var ridge_n := FastNoiseLite.new()
 	ridge_n.seed = 771203
 	ridge_n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
@@ -1413,14 +1543,12 @@ func _build_seamless_karamken() -> void:
 	ridge_n.fractal_octaves = 4
 	ridge_n.fractal_gain = 0.5
 	ridge_n.frequency = 1.0 / 180.0
-
 	var crag_n := FastNoiseLite.new()
 	crag_n.seed = 449017
 	crag_n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
 	crag_n.fractal_type = FastNoiseLite.FRACTAL_RIDGED
 	crag_n.fractal_octaves = 3
 	crag_n.frequency = 1.0 / 55.0
-
 	var gully_n := FastNoiseLite.new()
 	gully_n.seed = 205811
 	gully_n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
@@ -1434,7 +1562,6 @@ func _build_seamless_karamken() -> void:
 			var wz: float = -half + z * step
 			var idx2: int = z * grid_w + x
 			var hv: float = raw_h[idx2]
-			# ШЕРОХОВАТОСТЬ СИЛЬНЕЕ НА КРУТЫХ СКЛОНАХ, НЕ СОЗДАЁТ НОВЫХ ГОР
 			var local_slope: float = 0.0
 			if x > 0 and x < grid_w - 1 and z > 0 and z < grid_w - 1:
 				var dxh: float = raw_h[idx2 + 1] - raw_h[idx2 - 1]
@@ -1523,16 +1650,13 @@ float px_m = max(length(dFdx(v_world.xz)), length(dFdy(v_world.xz)));
 float fine_lod = 1.0 - smoothstep(detail_begin, detail_end, px_m);
 float geo_lod = 1.0 - smoothstep(0.30, 1.20, px_m);
 float mid_lod = 1.0 - smoothstep(detail_end, detail_end * 8.0, px_m);
-// ВЫСОТНЫЕ ПОРОГИ В ДОЛЯХ ПЕРЕПАДА, А НЕ В ЗАШИТЫХ МЕТРАХ
 float hn = clamp(v_local_h / max(height_span, 1.0), 0.0, 1.0);
-
 vec3 sat_raw = texture(sat_tex, UV).rgb;
 float blue_cast = max(0.0, sat_raw.b - max(sat_raw.r, sat_raw.g));
 sat_raw.b -= blue_cast * 0.72;
 sat_raw.r += blue_cast * 0.12;
 float sat_luma = dot(sat_raw, vec3(0.299, 0.587, 0.114));
 vec3 sat_col = mix(vec3(sat_luma), sat_raw, 1.24) * 0.94;
-
 vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
 vec4 mic = mix(vec4(0.5), texture(micro_tex, v_world.xz / micro_tile), fine_lod);
 float mot = (mac.r * 0.5 + mac.g * 0.3 + mac.b * 0.2 - 0.5);
@@ -1702,10 +1826,10 @@ if (is_winter) {
 				for lx in range(vpc):
 					var gxi: int = gx0 + lx
 					var gzi: int = gz0 + lz
-					var src: int = gzi * grid_w + gxi
+					var src_i: int = gzi * grid_w + gxi
 					var dst: int = lz * vpc + lx
-					verts[dst] = Vector3(float(lx) * step, raw_h[src], float(lz) * step)
-					nrs[dst] = normals[src]
+					verts[dst] = Vector3(float(lx) * step, raw_h[src_i], float(lz) * step)
+					nrs[dst] = normals[src_i]
 					uvs[dst] = Vector2(float(gxi) / float(res), float(gzi) / float(res))
 			for lz in range(qpc):
 				for lx in range(qpc):
@@ -1746,7 +1870,8 @@ if (is_winter) {
 		mi.owner = get_tree().edited_scene_root
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | вершин %d ===" % [cps * cps, grid_w * grid_w])
+	print("=== РЕЛЬЕФ: кусков %d | вершин %d | источник %s ===" % [
+		cps * cps, grid_w * grid_w, "PNG 16 БИТ" if used_direct else "GODOT 8 БИТ"])
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
@@ -1771,7 +1896,7 @@ uniform float trail_size = 128.0;
 uniform float micro_tile = 9.0;
 uniform vec3 terrain_offset;
 uniform float map_size = 9687.0;
-uniform float grid_res = 768.0;
+uniform float grid_res = 1024.0;
 uniform vec3 player_pos = vec3(0.0);
 varying float v_d;
 varying float v_h;
