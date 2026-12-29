@@ -29,6 +29,11 @@ extends Node3D
 @export_range(0.8, 4.0, 0.05) var far_spacing_mid: float = 1.60
 @export_range(0.8, 5.0, 0.05) var far_spacing_far: float = 2.20
 @export_range(1024, 4096, 512) var veg_sat_res: int = 3072
+# ГДЕ ГАСИТСЯ МЕЛКАЯ ДЕТАЛЬ. МЕТРОВ НА ПИКСЕЛЬ: НАЧАЛО И ПОЛНОЕ ГашЕНИЕ.
+@export_range(0.05, 1.0, 0.05) var detail_fade_begin_m: float = 0.20
+@export_range(0.5, 4.0, 0.1) var detail_fade_end_m: float = 1.60
+# СИЛА МИКРОРЕЛЬЕФА. БОЛЬШЕ = КРУЧЕ БУГРЫ, НО ВЫШЕ РИСК РЯБИ.
+@export_range(0.0, 3.0, 0.1) var bump_strength: float = 1.0
 
 const HEIGHTMAP_PATH := "res://Heightmap/60_332_151_244_11_2048_2048_16bit.png"
 const FAST_SAT_PATH := "res://terrain_data/karamken_hd_sat.jpg"
@@ -131,6 +136,7 @@ var far_stlanik_cap: int = 0
 var imp_info_a: Dictionary = {}
 var imp_info_b: Dictionary = {}
 var imp_aspect_avg: float = IMP_ASPECT_TREE
+var terrain_mat_ref: ShaderMaterial
 
 func _ready() -> void:
 	if Engine.is_editor_hint():
@@ -168,7 +174,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: лес по снимку | сопки без выбеливания ===")
+	print("=== МИР КАРАМКЕНА: мип-карты включены, деталь гасится по размеру пикселя ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -517,6 +523,7 @@ varying float v_seed;
 varying float v_haze;
 varying float v_pick;
 varying vec2 v_uv;
+varying float v_px;
 void vertex() {
 	vec3 wp = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	float sx = length(MODEL_MATRIX[0].xyz);
@@ -531,6 +538,8 @@ void vertex() {
 	vec4 r = mix(rect_b, rect_a, v_pick);
 	sx *= mix(corr_b, corr_a, v_pick);
 	v_uv = r.xy + UV * r.zw;
+	// МЕТРОВ НА ПИКСЕЛЬ ПО ДАЛЬНОСТИ: ДЛЯ МЯГКОГО ПОРОГА ОТСЕЧЕНИЯ
+	v_px = d * 0.0016;
 	vec3 cam_right = normalize(INV_VIEW_MATRIX[0].xyz);
 	vec3 cam_up = normalize(INV_VIEW_MATRIX[1].xyz);
 	vec3 world = wp + cam_right * (VERTEX.x * sx * v_vis) + cam_up * (VERTEX.y * sy * v_vis);
@@ -551,7 +560,8 @@ void fragment() {
 	col = mix(col, haze_col, v_haze * 0.46);
 	ALBEDO = col;
 	ALPHA = a * v_vis;
-	ALPHA_SCISSOR_THRESHOLD = 0.30;
+	// ПОРОГ РАСТЁТ С ДАЛЬНОСТЬЮ: МЕЛКИЕ ИГЛЫ НЕ МИГАЮТ НА КРОМКЕ
+	ALPHA_SCISSOR_THRESHOLD = clamp(0.30 + v_px * 0.055, 0.30, 0.62);
 	ROUGHNESS = 0.95;
 	SPECULAR = 0.0;
 }
@@ -1065,8 +1075,13 @@ func _process(delta: float) -> void:
 	var winter_on := false
 	if terrain and terrain.material_override is ShaderMaterial:
 		var t_mat := terrain.material_override as ShaderMaterial
+		terrain_mat_ref = t_mat
 		var w_param = t_mat.get_shader_parameter("is_winter")
 		winter_on = bool(w_param) if w_param != null else false
+		# РУЧКИ ДЕТАЛИ ЖИВУТ В ИНСПЕКТОРЕ, ПРИМЕНЯЕМ КАЖДЫЙ КАДР
+		t_mat.set_shader_parameter("detail_begin", detail_fade_begin_m)
+		t_mat.set_shader_parameter("detail_end", detail_fade_end_m)
+		t_mat.set_shader_parameter("bump_strength", bump_strength)
 		if winter_on and snow_patch_mat and trail_img:
 			var tr_param = t_mat.get_shader_parameter("trail")
 			if tr_param != null and tracked_player:
@@ -1256,24 +1271,28 @@ func _bake_detail_textures() -> void:
 	var m1 := _bake_tileable_field(ms, macro_terms, 2)
 	var m2 := _bake_tileable_field(ms, macro_terms, 3)
 	var m3 := _bake_tileable_field(ms, macro_terms, 4)
-	var mimg := Image.create(ms, ms, false, Image.FORMAT_RGBA8)
+	var mimg := Image.create(ms, ms, true, Image.FORMAT_RGBA8)
 	for z in range(ms):
 		for x in range(ms):
 			var i: int = z * ms + x
 			mimg.set_pixel(x, z, Color(m0[i], m1[i], m2[i], m3[i]))
+	# МИП-КАРТЫ ОБЯЗАТЕЛЬНЫ: БЕЗ НИХ filter_linear_mipmap НЕ ФИЛЬТРУЕТ И ИДЁТ РЯБЬ
+	mimg.generate_mipmaps()
 	macro_tex = ImageTexture.create_from_image(mimg)
-	var us: int = 192
+	# 256 ВМЕСТО 192: СТЕПЕНЬ ДВОЙКИ, МИПЫ СТРОЯТСЯ КОРРЕКТНО
+	var us: int = 256
 	var u0 := _bake_tileable_field(us, micro_terms, 11)
 	var u1 := _bake_tileable_field(us, micro_terms, 12)
 	var u2 := _bake_tileable_field(us, micro_terms, 13)
 	var u3 := _bake_tileable_field(us, micro_terms, 14)
-	var uimg := Image.create(us, us, false, Image.FORMAT_RGBA8)
+	var uimg := Image.create(us, us, true, Image.FORMAT_RGBA8)
 	for z in range(us):
 		for x in range(us):
 			var i2: int = z * us + x
 			uimg.set_pixel(x, z, Color(u0[i2], u1[i2], u2[i2], u3[i2]))
+	uimg.generate_mipmaps()
 	micro_tex = ImageTexture.create_from_image(uimg)
-	print("=== РЕЛЬЕФ: детализация запечена ===")
+	print("=== РЕЛЬЕФ: детализация запечена | МИП-КАРТЫ ЕСТЬ ===")
 
 func _build_seamless_karamken() -> void:
 	map_size_meters = 61440.0
@@ -1373,6 +1392,8 @@ func _build_seamless_karamken() -> void:
 		sat_bytes = cached_sat_img.get_data()
 		sat_w = cached_sat_img.get_width()
 		sat_h = cached_sat_img.get_height()
+		# СНИМОК ТОЖЕ БЕЗ МИПОВ РОЖДАЛ РЯБЬ НА ДАЛЬНИХ СКЛОНАХ
+		cached_sat_img.generate_mipmaps()
 		cached_sat_tex = ImageTexture.create_from_image(cached_sat_img)
 		sat_tex = cached_sat_tex
 	for old in get_children():
@@ -1401,19 +1422,22 @@ func _build_seamless_karamken() -> void:
 shader_type spatial;
 render_mode blend_mix, depth_draw_opaque, cull_back, diffuse_burley, specular_schlick_ggx;
 uniform sampler2D sat_tex : source_color, filter_linear_mipmap_anisotropic, repeat_disable;
-uniform sampler2D macro_tex : filter_linear_mipmap, repeat_enable;
-uniform sampler2D micro_tex : filter_linear_mipmap, repeat_enable;
-uniform sampler2D tex_duff : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D tex_gravel : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D tex_ochre : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D tex_rust : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D tex_shards : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D tex_slate : source_color, filter_linear_mipmap, repeat_enable;
-uniform sampler2D tex_violet : source_color, filter_linear_mipmap, repeat_enable;
+uniform sampler2D macro_tex : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D micro_tex : filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_duff : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_gravel : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_ochre : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_rust : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_shards : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_slate : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+uniform sampler2D tex_violet : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
 uniform bool has_geo_tex = false;
 uniform bool is_winter = false;
 uniform float macro_tile = 112.0;
 uniform float micro_tile = 9.0;
+uniform float detail_begin = 0.20;
+uniform float detail_end = 1.60;
+uniform float bump_strength = 1.0;
 uniform vec3 trail[250];
 varying vec3 v_world;
 varying vec3 v_normal_w;
@@ -1424,6 +1448,11 @@ v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 v_normal_w = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 void fragment() {
+// МЕТРОВ НА ПИКСЕЛЬ. ГЛАВНАЯ ЗАЩИТА ОТ РЯБИ: РАБОТАЕТ НА ЛЮБОМ УГЛЕ И РАЗРЕШЕНИИ.
+float px_m = max(length(dFdx(v_world.xz)), length(dFdy(v_world.xz)));
+float fine_lod = 1.0 - smoothstep(detail_begin, detail_end, px_m);
+float mid_lod = 1.0 - smoothstep(detail_end, detail_end * 12.0, px_m);
+
 vec3 sat_raw = texture(sat_tex, UV).rgb;
 float blue_cast = max(0.0, sat_raw.b - max(sat_raw.r, sat_raw.g));
 sat_raw.b -= blue_cast * 0.72;
@@ -1431,23 +1460,24 @@ sat_raw.r += blue_cast * 0.12;
 float sat_luma = dot(sat_raw, vec3(0.299, 0.587, 0.114));
 vec3 sat_col = mix(vec3(sat_luma), sat_raw, 1.24) * 0.94;
 vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
-vec4 mic = texture(micro_tex, v_world.xz / micro_tile);
+// МЕЛКАЯ ТЕКСТУРА ПЛАВНО УХОДИТ В СРЕДНЕЕ ЗНАЧЕНИЕ, КОГДА ПИКСЕЛЬ КРУПНЕЕ ЕЁ ДЕТАЛИ
+vec4 mic = mix(vec4(0.5), texture(micro_tex, v_world.xz / micro_tile), fine_lod);
 float cam_dist = length(v_world - CAMERA_POSITION_WORLD);
-float geo_fade = 1.0 - smoothstep(60.0, 280.0, cam_dist);
-float mid_detail = 1.0 - smoothstep(220.0, 2400.0, cam_dist);
+float geo_fade = (1.0 - smoothstep(60.0, 280.0, cam_dist)) * fine_lod;
+float mid_detail = (1.0 - smoothstep(220.0, 2400.0, cam_dist)) * mid_lod;
 float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
 float edge_warp = (mac.r - 0.5) * 0.18 + (mic.g - 0.5) * 0.05;
 float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
 float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
 float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
-vec3 far_col = sat_col * (0.82 + 0.32 * mac.r) * (0.88 + 0.24 * mac.g);
+vec3 far_col = sat_col * (0.88 + 0.20 * mac.r) * (0.92 + 0.16 * mac.g);
 float mtn = smoothstep(135.0, 320.0, v_local_h);
 float mtn_crag = 0.0;
 if (mtn > 0.01) {
 	vec4 pv = texture(macro_tex, v_world.xz / 2150.0);
 	vec4 pm = texture(macro_tex, v_world.xz / 530.0);
 	vec4 pf = texture(macro_tex, v_world.xz / 132.0);
-	vec4 pc = texture(micro_tex, v_world.xz / 31.0);
+	vec4 pc = mix(vec4(0.5), texture(micro_tex, v_world.xz / 31.0), mid_lod);
 	float w_rust  = smoothstep(0.34, 0.66, pv.r);
 	float w_slate = smoothstep(0.36, 0.68, pv.g);
 	float w_gold  = smoothstep(0.32, 0.64, pv.b);
@@ -1459,11 +1489,11 @@ if (mtn > 0.01) {
 	vec3 c_green = vec3(0.192, 0.248, 0.144);
 	vec3 prov_col = (c_rust * w_rust + c_slate * w_slate + c_gold * w_gold + c_green * w_green) / wsum;
 	mtn_crag = pc.g * 0.55 + pf.g * 0.45;
-	prov_col *= 0.74 + 0.44 * mtn_crag;
+	prov_col *= 0.78 + 0.34 * mtn_crag;
 	float crest = smoothstep(0.40, 0.72, slope);
 	prov_col = mix(prov_col, prov_col * 1.10 + vec3(0.018), crest * 0.30);
 	float talus = smoothstep(0.15, 0.38, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
-	prov_col = mix(prov_col, vec3(0.360, 0.338, 0.302) * (0.82 + 0.34 * pc.b), talus * 0.68);
+	prov_col = mix(prov_col, vec3(0.360, 0.338, 0.302) * (0.84 + 0.26 * pc.b), talus * 0.68);
 	float hollow = 1.0 - smoothstep(0.19, 0.45, slope);
 	float scrub = hollow * (1.0 - smoothstep(320.0, 470.0, v_local_h)) * smoothstep(0.38, 0.74, pc.g);
 	prov_col = mix(prov_col, mix(vec3(0.094, 0.148, 0.080), vec3(0.184, 0.236, 0.112), pc.g), scrub * 0.88);
@@ -1494,7 +1524,7 @@ if (has_geo_tex && geo_fade > 0.01) {
 		forest = mix(forest, vec3(0.42, 0.45, 0.36) * (0.80 + 0.4 * tussock), mic.a * 0.62);
 		vec3 stony = mix(gravel, shards_g, mac.b);
 		float grav_w = clamp(mic.b * 0.78 + smoothstep(0.12, 0.32, slope + edge_warp * 0.55) * 0.55, 0.0, 0.88);
-		ground_col = mix(forest, stony * 0.88, grav_w) * (0.82 + 0.24 * tussock);
+		ground_col = mix(forest, stony * 0.88, grav_w) * (0.86 + 0.18 * tussock);
 	}
 	if (rock_mask > 0.03) {
 		vec3 slate = texture(tex_slate, wp * 0.85).rgb;
@@ -1506,7 +1536,7 @@ if (has_geo_tex && geo_fade > 0.01) {
 		vec3 warm = mix(ochre_t, rust_t, mic.a);
 		vec3 geo_rock = mix(base, warm, 0.50 + 0.30 * mac.g);
 		geo_rock = mix(geo_rock, violet, smoothstep(0.62, 0.92, mac.a) * 0.22);
-		geo_rock *= 0.86 * (0.84 + 0.30 * mac.r);
+		geo_rock *= 0.88 * (0.88 + 0.22 * mac.r);
 		rock_col = mix(far_col, geo_rock, 0.88);
 	}
 }
@@ -1525,16 +1555,19 @@ if (is_winter) {
 	ALBEDO = mix(winter_col, winter_col * vec3(0.76, 0.82, 0.92), ridge_c * 0.48);
 	ROUGHNESS = clamp(mix(0.86, 0.95, bare_w), 0.70, 0.98);
 	SPECULAR = 0.12 * mid_detail;
-	float wh = mic.r * 0.20 + mtn_crag * mtn * 0.55;
-	NORMAL_MAP = normalize(vec3(-dFdx(wh) * 3.0, -dFdy(wh) * 3.0, 1.0)) * 0.5 + 0.5;
-	NORMAL_MAP_DEPTH = 0.34 * max(geo_fade, mtn * 0.7);
+	// РЕЛЬЕФ СНЕГА ТОЛЬКО ИЗ НИЗКОЙ ЧАСТОТЫ, БЕЗ ЯРКОСТИ АЛЬБЕДО
+	float wh = mic.r * 0.30 + mtn_crag * mtn * 0.40;
+	float wgain = 1.6 * bump_strength * fine_lod;
+	NORMAL_MAP = normalize(vec3(-dFdx(wh) * wgain, -dFdy(wh) * wgain, 1.0)) * 0.5 + 0.5;
+	NORMAL_MAP_DEPTH = 0.28 * fine_lod * bump_strength;
 } else {
 	ALBEDO = summer_col;
-	float micro_h = mic.r * 0.20 + mtn_crag * mtn * 0.66 + dot(summer_col, vec3(0.299, 0.587, 0.114)) * 0.55;
-	float bump_gain = mix(2.8, 6.6, max(rock_mask, mtn)) * (0.40 + 0.60 * mid_detail);
+	// ЯРКОСТЬ АЛЬБЕДО УБРАНА ИЗ ВЫСОТЫ: ОНА ПРЕВРАЩАЛА ШУМ СНИМКА В БУГРЫ
+	float micro_h = mic.r * 0.35 + mtn_crag * mtn * 0.45;
+	float bump_gain = mix(1.1, 2.2, max(rock_mask, mtn)) * bump_strength * fine_lod;
 	NORMAL_MAP = normalize(vec3(-dFdx(micro_h) * bump_gain, -dFdy(micro_h) * bump_gain, 1.0)) * 0.5 + 0.5;
-	NORMAL_MAP_DEPTH = mix(0.45, 0.95, max(rock_mask, mtn)) * (0.40 + 0.60 * mid_detail);
-	ROUGHNESS = clamp(mix(0.92, 0.96, rock_mask) + (mic.b - 0.5) * 0.05, 0.76, 0.98);
+	NORMAL_MAP_DEPTH = mix(0.30, 0.55, max(rock_mask, mtn)) * fine_lod * bump_strength;
+	ROUGHNESS = clamp(mix(0.92, 0.96, rock_mask) + (mic.b - 0.5) * 0.04, 0.76, 0.98);
 	SPECULAR = mix(0.03, 0.09, rock_mask) * mid_detail;
 }
 }
@@ -1547,6 +1580,9 @@ if (is_winter) {
 	mat.set_shader_parameter("micro_tex", micro_tex)
 	mat.set_shader_parameter("macro_tile", MACRO_TILE_M)
 	mat.set_shader_parameter("micro_tile", MICRO_TILE_M)
+	mat.set_shader_parameter("detail_begin", detail_fade_begin_m)
+	mat.set_shader_parameter("detail_end", detail_fade_end_m)
+	mat.set_shader_parameter("bump_strength", bump_strength)
 	var geo_pairs := [
 		["tex_duff", DUFF_TEX_PATH], ["tex_gravel", GRAVEL_TEX_PATH],
 		["tex_ochre", OCHRE_TEX_PATH], ["tex_rust", RUST_TEX_PATH],
@@ -1565,6 +1601,7 @@ if (is_winter) {
 	for i in range(250):
 		empty_trail.append(Vector3(9999.0, 0.0, 9999.0))
 	mat.set_shader_parameter("trail", empty_trail)
+	terrain_mat_ref = mat
 
 	var mi := MeshInstance3D.new()
 	mi.name = "SeamlessTerrain"
@@ -1636,7 +1673,7 @@ if (is_winter) {
 		mi.owner = get_tree().edited_scene_root
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | гребни и кулуары запечены ===" % (cps * cps))
+	print("=== РЕЛЬЕФ: кусков %d | снимок с мипами %s ===" % [cps * cps, "ДА" if sat_tex else "НЕТ"])
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
@@ -1717,19 +1754,22 @@ NORMAL = normalize(vec3(h0 - hx, e, h0 - hz));
 }
 void fragment() {
 if (v_edge_fade < 0.01) discard;
-vec4 mic = texture(micro_tex, v_wp_xz / (micro_tile * 0.22));
-float sparkle = smoothstep(0.88, 0.99, mic.a);
+float px_m = max(length(dFdx(v_wp_xz)), length(dFdy(v_wp_xz)));
+float fine_lod = 1.0 - smoothstep(0.05, 0.45, px_m);
+vec4 mic = mix(vec4(0.5), texture(micro_tex, v_wp_xz / (micro_tile * 0.22)), fine_lod);
+float sparkle = smoothstep(0.90, 0.99, mic.a) * fine_lod;
 vec3 col = mix(vec3(0.42, 0.54, 0.72), vec3(0.76, 0.83, 0.93), smoothstep(0.18, 0.48, v_h));
 col = mix(col, vec3(0.92, 0.95, 0.99), smoothstep(0.48, 0.75, v_h));
 col = mix(col, vec3(0.28, 0.38, 0.56), v_d * 0.88);
-col -= (1.0 - mic.r) * 0.04;
+col -= (1.0 - mic.r) * 0.03;
 col += vec3(0.16, 0.18, 0.22) * sparkle;
 ALBEDO = col;
 ALPHA = v_edge_fade;
-NORMAL_MAP = normalize(vec3(-dFdx(mic.r) * 1.4, -dFdy(mic.r) * 1.4, 1.0)) * 0.5 + 0.5;
-NORMAL_MAP_DEPTH = 0.35;
+float sh2 = mic.r * 0.30;
+NORMAL_MAP = normalize(vec3(-dFdx(sh2) * 1.0, -dFdy(sh2) * 1.0, 1.0)) * 0.5 + 0.5;
+NORMAL_MAP_DEPTH = 0.25 * fine_lod;
 ROUGHNESS = 0.84;
-SPECULAR = 0.18;
+SPECULAR = 0.18 * fine_lod;
 }
 """
 	snow_patch_mat = ShaderMaterial.new()
