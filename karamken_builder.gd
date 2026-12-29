@@ -20,18 +20,14 @@ extends Node3D
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
 @export_range(0.2, 3.0, 0.05) var far_wall_multiplier: float = 1.0
 @export var far_attempts: int = 900000
-# ПОДПОРКА ПОСАДКИ БЕЗ ЗЕЛЕНИ. НОЛЬ = ЛЕС ТОЛЬКО ТАМ, ГДЕ ОН ЕСТЬ НА СНИМКЕ.
 @export_range(0.0, 1.0, 0.02) var far_base_density: float = 0.0
-# МИНИМАЛЬНАЯ УВЕРЕННОСТЬ ПО СНИМКУ. ВЫШЕ = СТРОЖЕ, ЛЕС ТОЛЬКО В ЯВНОЙ ТАЙГЕ.
 @export_range(0.02, 0.60, 0.02) var far_veg_min: float = 0.18
 @export_range(4.0, 20.0, 0.5) var far_tree_height: float = 12.0
 @export_range(1.0, 6.0, 0.1) var far_stlanik_height: float = 3.0
 @export_range(0.5, 2.0, 0.05) var far_width_scale: float = 1.0
-# ШАГ ПОСАДКИ В ДОЛЯХ ШИРИНЫ ДЕРЕВА: БЛИЖНЯЯ / СРЕДНЯЯ / ДАЛЬНЯЯ ПОЛОСА
 @export_range(0.8, 3.0, 0.05) var far_spacing_near: float = 1.25
 @export_range(0.8, 4.0, 0.05) var far_spacing_mid: float = 1.60
 @export_range(0.8, 5.0, 0.05) var far_spacing_far: float = 2.20
-# РАЗРЕШЕНИЕ СНИМКА ДЛЯ ПОСАДКИ. БОЛЬШЕ = ТОЧНЕЕ ГРАНИЦЫ ЛЕСА, НО БОЛЬШЕ ПАМЯТИ.
 @export_range(1024, 4096, 512) var veg_sat_res: int = 3072
 
 const HEIGHTMAP_PATH := "res://Heightmap/60_332_151_244_11_2048_2048_16bit.png"
@@ -59,7 +55,6 @@ const INFO_TOTAL := 16384
 const INFO_FLOATS := 98304
 const BAKE_BUDGET_US := 4000
 
-# МАСКА ДОРОГ НА ВСЮ ДАЛЬНОСТЬ ЛЕСА, А НЕ ТОЛЬКО НА БЛИЖНИЙ КЭШ
 const ROAD_HALF := 6144.0
 const ROAD_STEP := 24.0
 const ROAD_DIM := 512
@@ -101,7 +96,6 @@ var info_ready: bool = false
 var info_building: bool = false
 var info_built_seg: int = -1
 
-# СНИМОК ВЫСОКОГО РАЗРЕШЕНИЯ ТОЛЬКО ДЛЯ РЕШЕНИЯ, ГДЕ РАСТЁТ ЛЕС
 var veg_bytes := PackedByteArray()
 var veg_w: int = 0
 var veg_h: int = 0
@@ -174,7 +168,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: лес строго по снимку, без выдуманных прогалин ===")
+	print("=== МИР КАРАМКЕНА: лес по снимку | сопки без выбеливания ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -390,7 +384,6 @@ func _imp_corr(info: Dictionary, base_aspect: float) -> float:
 		return 1.0
 	return clampf(asp / base_aspect * far_width_scale, 0.15, 8.0)
 
-# СНИМОК ДЛЯ ПОСАДКИ: ОТДЕЛЬНАЯ КОПИЯ ВЫСОКОГО РАЗРЕШЕНИЯ
 func _bake_veg_satellite() -> void:
 	var path: String = FAST_SAT_PATH if ResourceLoader.exists(FAST_SAT_PATH) else FALLBACK_SAT_PATH
 	if not ResourceLoader.exists(path):
@@ -415,7 +408,6 @@ func _bake_veg_satellite() -> void:
 	print("=== ДАЛЬНИЙ ЛЕС: снимок посадки %d x %d | %.1f м на пиксель ===" % [
 		veg_w, veg_h, map_size_meters / float(maxi(1, veg_w))])
 
-# МАСКА ДОРОГ: РЕАЛЬНАЯ ГЕОМЕТРИЯ ПУТЕЙ НА ВСЮ ДАЛЬНОСТЬ
 func _bake_road_mask() -> void:
 	var m := PackedByteArray()
 	m.resize(ROAD_TOTAL)
@@ -453,27 +445,20 @@ func _bake_road_mask() -> void:
 	road_ready = true
 	print("=== ДАЛЬНИЙ ЛЕС: маска дорог готова | отрезков %d | радиус %.0f м ===" % [seg_count, ROAD_HALF])
 
-# КЛАССИФИКАЦИЯ ПОВЕРХНОСТИ ПО ЦВЕТУ СНИМКА.
-# ВОДА, СНЕГ, ГОЛЫЙ КАМЕНЬ, ОСЫПЬ, ПЕСОК, ПОСТРОЙКИ -> ЛЕСА НЕТ.
-# ТЁМНАЯ ЗЕЛЕНАЯ КРОНА -> ЛЕС ЕСТЬ, ТЕМ ГУЩЕ, ЧЕМ ТЕМНЕЕ.
 func _classify_forest(r: float, g: float, b: float) -> float:
 	var mx: float = maxf(r, maxf(g, b))
 	var mn: float = minf(r, minf(g, b))
 	var luma: float = r * 0.299 + g * 0.587 + b * 0.114
 	var sat: float = (mx - mn) / maxf(mx, 0.001)
 	var green_excess: float = (g - r) / maxf(g, 0.001)
-	# ВОДА: СИНИЙ ПРЕОБЛАДАЕТ, ЗЕЛЕНИ НАД КРАСНЫМ МАЛО
 	if b > g * 1.12 and green_excess < 0.10:
 		return 0.0
-	# СНЕГ И ЛЁД: ОЧЕНЬ СВЕТЛО И ПОЧТИ БЕЗ ЦВЕТА
 	if luma > 0.70 and sat < 0.20:
 		return 0.0
-	# ГОЛЫЙ КАМЕНЬ, ОСЫПЬ, ГАЛЬКА, ПЕСОК, КРЫШИ: ЦВЕТА НЕТ
 	if sat < 0.13:
 		return 0.0
 	if luma > 0.52 and sat < 0.26:
 		return 0.0
-	# ЛЕС: ЗЕЛЁНЫЙ КАНАЛ ВЫШЕ КРАСНОГО, СИНИЙ НЕ ЗАДАВЛИВАЕТ ЗЕЛЕНЬ
 	if green_excess < 0.06:
 		return 0.0
 	if b > g * 1.20:
@@ -481,7 +466,6 @@ func _classify_forest(r: float, g: float, b: float) -> float:
 	var dark: float = 1.0 - smoothstep(0.16, 0.48, luma)
 	return clampf(green_excess * 3.2, 0.0, 1.0) * dark
 
-# БИЛИНЕЙНАЯ ВЫБОРКА СНИМКА: ГРАНИЦЫ ЛЕСА ПЛАВНЫЕ, НЕ КВАДРАТАМИ ПО 30 М
 func _veg_at(lx: float, lz: float, bytes: PackedByteArray, w: int, h: int) -> float:
 	if w <= 1 or h <= 1 or bytes.is_empty():
 		return 0.0
@@ -675,7 +659,6 @@ func _far_rebuild() -> void:
 	WorkerThreadPool.add_task(func() -> void:
 		_far_sample(center, radius * 0.85, int(attempts * 0.75), false))
 
-# КВОТЫ ПО ПЛОЩАДИ ПОЛОС И ШАГУ ОТ ШИРИНЫ ДЕРЕВА
 func _band_quotas(cap: int, b_in: float, b0: float, b1: float, b2: float, tree_w: float) -> Array[int]:
 	var a0: float = PI * maxf(1.0, b0 * b0 - b_in * b_in)
 	var a1: float = PI * maxf(1.0, b1 * b1 - b0 * b0)
@@ -726,7 +709,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	var vh: int = veg_h
 	var cache_ok: bool = cache.size() == INFO_FLOATS and road.size() == INFO_TOTAL
 	var max_alt: float = 860.0 if want_trees else 1100.0
-	# КРУТИЗНА: ЛЕС НЕ РАСТЁТ НА СКАЛЕ. БЫЛО 0.46 (57 ГРАДУСОВ), СТАЛО 0.30 (30)
 	var max_slope: float = 0.30 if want_trees else 0.44
 	var floor_d: float = far_base_density
 	var veg_min: float = far_veg_min
@@ -757,13 +739,11 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 		if maxf(absf(lx), absf(lz)) > safe:
 			continue
 
-		# ГЛАВНЫЙ ФИЛЬТР: СНЯТОК РЕШАЕТ, ЕСТЬ ЗДЕСЬ ЛЕС ИЛИ НЕТ
 		var veg: float = _veg_at(lx, lz, vbytes, vw, vh)
 		if veg < veg_min:
 			rej_photo += 1
 			continue
 
-		# ДОРОГА: РЕАЛЬНАЯ ГЕОМЕТРИЯ ПУТЕЙ, НА ВСЮ ДАЛЬНОСТЬ
 		if rmask_ok:
 			var rgx: int = int((wx + ROAD_HALF) / ROAD_STEP)
 			var rgz: int = int((wz + ROAD_HALF) / ROAD_STEP)
@@ -798,7 +778,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 				rej_water += 1
 				continue
 
-		# ГУСТОТА ОТ УВЕРЕННОСТИ СНИМКА. НИКАКОГО ВЫДУМАННОГО ШУМА.
 		var alt_fade: float = 1.0 - smoothstep(max_alt * 0.80, max_alt, gy)
 		var chance: float = clampf(floor_d + (1.0 - floor_d) * veg, 0.0, 1.0) * alt_fade
 		if rng.randf() > chance:
@@ -1480,24 +1459,27 @@ if (mtn > 0.01) {
 	vec3 c_green = vec3(0.192, 0.248, 0.144);
 	vec3 prov_col = (c_rust * w_rust + c_slate * w_slate + c_gold * w_gold + c_green * w_green) / wsum;
 	mtn_crag = pc.g * 0.55 + pf.g * 0.45;
-	prov_col *= 0.70 + 0.62 * mtn_crag;
+	prov_col *= 0.74 + 0.44 * mtn_crag;
 	float crest = smoothstep(0.40, 0.72, slope);
-	prov_col = mix(prov_col, prov_col * 1.32 + vec3(0.035), crest * 0.55);
+	prov_col = mix(prov_col, prov_col * 1.10 + vec3(0.018), crest * 0.30);
 	float talus = smoothstep(0.15, 0.38, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
-	prov_col = mix(prov_col, vec3(0.400, 0.375, 0.335) * (0.80 + 0.42 * pc.b), talus * 0.72);
+	prov_col = mix(prov_col, vec3(0.360, 0.338, 0.302) * (0.82 + 0.34 * pc.b), talus * 0.68);
 	float hollow = 1.0 - smoothstep(0.19, 0.45, slope);
 	float scrub = hollow * (1.0 - smoothstep(320.0, 470.0, v_local_h)) * smoothstep(0.38, 0.74, pc.g);
 	prov_col = mix(prov_col, mix(vec3(0.094, 0.148, 0.080), vec3(0.184, 0.236, 0.112), pc.g), scrub * 0.88);
-	prov_col = mix(prov_col, sat_col * 1.55, 0.30);
-	float couloir = smoothstep(0.58, 0.88, pm.r) * hollow;
-	float snowp = smoothstep(600.0, 900.0, v_local_h) * couloir * smoothstep(0.50, 0.80, pm.b);
-	prov_col = mix(prov_col, vec3(0.90, 0.93, 0.97), clamp(snowp, 0.0, 1.0) * 0.93);
+	prov_col = mix(prov_col, sat_col * 1.05, 0.28);
+	float pl = dot(prov_col, vec3(0.299, 0.587, 0.114));
+	float pmx = max(prov_col.r, max(prov_col.g, prov_col.b));
+	float pmn = min(prov_col.r, min(prov_col.g, prov_col.b));
+	float ps = (pmx - pmn) / max(pmx, 0.001);
+	float pale = smoothstep(0.46, 0.74, pl) * (1.0 - smoothstep(0.10, 0.30, ps));
+	prov_col = mix(prov_col, prov_col * 0.62 + vec3(0.045, 0.050, 0.058), pale * 0.90);
 	float sunf = clamp(dot(v_normal_w, normalize(vec3(0.55, 0.42, 0.72))), 0.0, 1.0);
-	prov_col *= 0.76 + 0.50 * sunf;
-	prov_col = mix(prov_col, prov_col * vec3(0.76, 0.83, 0.97), (1.0 - sunf) * 0.38);
+	prov_col *= 0.82 + 0.26 * sunf;
+	prov_col = mix(prov_col, prov_col * vec3(0.80, 0.86, 0.98), (1.0 - sunf) * 0.30);
 	far_col = mix(far_col, prov_col, mtn * 0.95);
 }
-far_col = mix(far_col, vec3(0.50, 0.55, 0.58), smoothstep(1600.0, 17000.0, cam_dist) * 0.30);
+far_col = mix(far_col, vec3(0.46, 0.52, 0.58), smoothstep(2200.0, 17000.0, cam_dist) * 0.22);
 vec3 ground_col = far_col;
 vec3 rock_col = far_col;
 if (has_geo_tex && geo_fade > 0.01) {
