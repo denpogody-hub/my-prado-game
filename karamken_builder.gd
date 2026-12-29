@@ -29,11 +29,13 @@ extends Node3D
 @export_range(0.8, 4.0, 0.05) var far_spacing_mid: float = 1.60
 @export_range(0.8, 5.0, 0.05) var far_spacing_far: float = 2.20
 @export_range(1024, 4096, 512) var veg_sat_res: int = 3072
-# ГДЕ ГАСИТСЯ МЕЛКАЯ ДЕТАЛЬ. МЕТРОВ НА ПИКСЕЛЬ: НАЧАЛО И ПОЛНОЕ ГашЕНИЕ.
-@export_range(0.05, 1.0, 0.05) var detail_fade_begin_m: float = 0.20
-@export_range(0.5, 4.0, 0.1) var detail_fade_end_m: float = 1.60
-# СИЛА МИКРОРЕЛЬЕФА. БОЛЬШЕ = КРУЧЕ БУГРЫ, НО ВЫШЕ РИСК РЯБИ.
-@export_range(0.0, 3.0, 0.1) var bump_strength: float = 1.0
+# МЕТРОВ НА ПИКСЕЛЬ: ГДЕ МЕЛКАЯ ДЕТАЛЬ НАЧИНАЕТ ГАСНУТЬ И ГДЕ ГАСНЕТ ПОЛНОСТЬЮ
+@export_range(0.05, 3.0, 0.05) var detail_fade_begin_m: float = 0.50
+@export_range(1.0, 16.0, 0.5) var detail_fade_end_m: float = 6.0
+# СИЛА МИКРОРЕЛЬЕФА. НОЛЬ = ПЛОСКАЯ ПОВЕРХНОСТЬ БЕЗ БУГРОВ.
+@export_range(0.0, 4.0, 0.1) var bump_strength: float = 1.6
+# ГЛУБИНА ПЯТНИСТОСТИ ПОРОДЫ. БОЛЬШЕ = КОНТРАСТНЕЕ ПЯТНА, НО ВЫШЕ РИСК УЗОРА.
+@export_range(0.0, 1.0, 0.05) var mottle_depth: float = 0.35
 
 const HEIGHTMAP_PATH := "res://Heightmap/60_332_151_244_11_2048_2048_16bit.png"
 const FAST_SAT_PATH := "res://terrain_data/karamken_hd_sat.jpg"
@@ -136,7 +138,6 @@ var far_stlanik_cap: int = 0
 var imp_info_a: Dictionary = {}
 var imp_info_b: Dictionary = {}
 var imp_aspect_avg: float = IMP_ASPECT_TREE
-var terrain_mat_ref: ShaderMaterial
 
 func _ready() -> void:
 	if Engine.is_editor_hint():
@@ -174,7 +175,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: мип-карты включены, деталь гасится по размеру пикселя ===")
+	print("=== МИР КАРАМКЕНА: шум вместо синусов, клетки быть не должно ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -324,7 +325,7 @@ func invalidate_vegetation_cache() -> void:
 	info_built_seg = -1
 	far_ready = false
 
-# ================= ДАЛЬНИЙ ЛЕС: 2 MultiMesh, 2 вызова =================
+# ================= ДАЛЬНИЙ ЛЕС =================
 
 func _make_unit_billboard() -> ArrayMesh:
 	var st := SurfaceTool.new()
@@ -538,7 +539,6 @@ void vertex() {
 	vec4 r = mix(rect_b, rect_a, v_pick);
 	sx *= mix(corr_b, corr_a, v_pick);
 	v_uv = r.xy + UV * r.zw;
-	// МЕТРОВ НА ПИКСЕЛЬ ПО ДАЛЬНОСТИ: ДЛЯ МЯГКОГО ПОРОГА ОТСЕЧЕНИЯ
 	v_px = d * 0.0016;
 	vec3 cam_right = normalize(INV_VIEW_MATRIX[0].xyz);
 	vec3 cam_up = normalize(INV_VIEW_MATRIX[1].xyz);
@@ -560,7 +560,6 @@ void fragment() {
 	col = mix(col, haze_col, v_haze * 0.46);
 	ALBEDO = col;
 	ALPHA = a * v_vis;
-	// ПОРОГ РАСТЁТ С ДАЛЬНОСТЬЮ: МЕЛКИЕ ИГЛЫ НЕ МИГАЮТ НА КРОМКЕ
 	ALPHA_SCISSOR_THRESHOLD = clamp(0.30 + v_px * 0.055, 0.30, 0.62);
 	ROUGHNESS = 0.95;
 	SPECULAR = 0.0;
@@ -610,8 +609,7 @@ func _build_far_forest_nodes() -> void:
 		imp_aspect_avg = ab
 	else:
 		imp_aspect_avg = IMP_ASPECT_TREE
-	print("=== ИМПОСТОРЫ: A кадр %s пропорции %.2f | B кадр %s пропорции %.2f ===" % [
-		str(imp_info_a.get("rect", Vector4())), aa, str(imp_info_b.get("rect", Vector4())), ab])
+	print("=== ИМПОСТОРЫ: A пропорции %.2f | B пропорции %.2f ===" % [aa, ab])
 
 	_bake_veg_satellite()
 
@@ -837,7 +835,7 @@ func _far_flush() -> void:
 		mmi.multimesh.buffer = trimmed
 		_far_no_cull(mmi)
 		mmi.visible = true
-		print("=== ДАЛЬНИЙ ЛЕС: %s %d шт | шаг %.1f м | 1 вызов ===" % [
+		print("=== ДАЛЬНИЙ ЛЕС: %s %d шт | шаг %.1f м ===" % [
 			"лиственница" if want_trees else "стланик", cnt, float(j.get("step", 0.0))])
 		print("=== ОТСЕВ %s: снимок %d | дорога %d | крутизна %d | высота %d | вода %d ===" % [
 			"лиственница" if want_trees else "стланик",
@@ -875,7 +873,7 @@ func _stream_start() -> void:
 		stream_prev = tracked_player.global_position
 	stream_on = true
 	stream_burst_until = stream_now + BURST_LEN
-	print("=== ПОДГРУЗКА: систем %d | дальний пояс на одном MultiMesh ===" % stream_managers.size())
+	print("=== ПОДГРУЗКА: систем %d ===" % stream_managers.size())
 
 func _stream_scan(root: Node) -> void:
 	stream_managers.clear()
@@ -1075,13 +1073,12 @@ func _process(delta: float) -> void:
 	var winter_on := false
 	if terrain and terrain.material_override is ShaderMaterial:
 		var t_mat := terrain.material_override as ShaderMaterial
-		terrain_mat_ref = t_mat
 		var w_param = t_mat.get_shader_parameter("is_winter")
 		winter_on = bool(w_param) if w_param != null else false
-		# РУЧКИ ДЕТАЛИ ЖИВУТ В ИНСПЕКТОРЕ, ПРИМЕНЯЕМ КАЖДЫЙ КАДР
 		t_mat.set_shader_parameter("detail_begin", detail_fade_begin_m)
 		t_mat.set_shader_parameter("detail_end", detail_fade_end_m)
 		t_mat.set_shader_parameter("bump_strength", bump_strength)
+		t_mat.set_shader_parameter("mottle_depth", mottle_depth)
 		if winter_on and snow_patch_mat and trail_img:
 			var tr_param = t_mat.get_shader_parameter("trail")
 			if tr_param != null and tracked_player:
@@ -1241,50 +1238,90 @@ func _align_valley_under_zero(root: Node) -> void:
 			cb2.velocity = Vector3.ZERO
 			cb2.floor_max_angle = deg_to_rad(95.0)
 
-func _bake_tileable_field(size: int, terms: Array, seed_off: int) -> PackedFloat32Array:
+# ================= БЕСШОВНЫЙ ШУМ ВМЕСТО СИНУСОВ =================
+# СИНУСЫ С ЦЕЛЫМИ ЧАСТОТАМИ ДАЮТ РЕШЁТКУ: ДВЕ ПЕРПЕНДИКУЛЯРНЫЕ ВОЛНЫ = КЛЕТКА.
+# ЗДЕСЬ РЕШЁТЧАТЫЙ VALUE-NOISE FBM: ПЕРИОД ЦЕЛЫЙ, ЗНАЧИТ ТАЙЛ ТОЧНЫЙ,
+# НО ЗНАЧЕНИЯ СЛУЧАЙНЫЕ, ПОЭТОМУ РЕГУЛЯРНОГО УЗОРА НЕТ.
+
+func _hash_lat(ix: int, iy: int, sd: int) -> float:
+	var h: int = (ix * 73856093) ^ (iy * 19349663) ^ (sd * 83492791)
+	h = h & 0xFFFFFF
+	h = (h * 1103515245 + 12345) & 0x7FFFFFFF
+	return float(h % 65536) / 65536.0
+
+func _bake_organic(size: int, base_cells: int, octaves: int, sd: int) -> PackedFloat32Array:
 	var out := PackedFloat32Array()
 	out.resize(size * size)
-	var rng := RandomNumberGenerator.new()
-	rng.seed = 90210 + seed_off
-	var harm: Array = []
-	var amp_sum: float = 0.0
-	for t in terms:
-		var amp: float = float(t[2])
-		harm.append([float(t[0]), float(t[1]), rng.randf_range(0.0, TAU), amp])
-		amp_sum += amp
-	var inv: float = TAU / float(size)
+	var lats: Array = []
+	var pers: Array = []
+	var amps: Array = []
+	var amp: float = 1.0
+	var total: float = 0.0
+	var p: int = maxi(2, base_cells)
+	for o in range(octaves):
+		var lat := PackedFloat32Array()
+		lat.resize(p * p)
+		for iy in range(p):
+			for ix in range(p):
+				lat[iy * p + ix] = _hash_lat(ix, iy, sd + o * 977)
+		lats.append(lat)
+		pers.append(p)
+		amps.append(amp)
+		total += amp
+		amp *= 0.5
+		p *= 2
+	var inv_size: float = 1.0 / float(size)
 	for z in range(size):
-		var fz: float = float(z)
+		var py: float = float(z) * inv_size
 		for x in range(size):
-			var fx: float = float(x)
+			var px: float = float(x) * inv_size
 			var v: float = 0.0
-			for h in harm:
-				v += sin((float(h[0]) * fx + float(h[1]) * fz) * inv + float(h[2])) * float(h[3])
-			out[z * size + x] = clampf(v / amp_sum * 0.5 + 0.5, 0.0, 1.0)
+			for o in range(octaves):
+				var per: int = pers[o]
+				var lat: PackedFloat32Array = lats[o]
+				var fx: float = px * float(per)
+				var fy: float = py * float(per)
+				var x0: int = int(fx)
+				var y0: int = int(fy)
+				var tx: float = fx - float(x0)
+				var ty: float = fy - float(y0)
+				var sx: float = tx * tx * (3.0 - 2.0 * tx)
+				var sy: float = ty * ty * (3.0 - 2.0 * ty)
+				var xa: int = x0 % per
+				var ya: int = y0 % per
+				var xb: int = (xa + 1) % per
+				var yb: int = (ya + 1) % per
+				var r0: int = ya * per
+				var r1: int = yb * per
+				var v00: float = lat[r0 + xa]
+				var v10: float = lat[r0 + xb]
+				var v01: float = lat[r1 + xa]
+				var v11: float = lat[r1 + xb]
+				v += lerpf(lerpf(v00, v10, sx), lerpf(v01, v11, sx), sy) * float(amps[o])
+			out[z * size + x] = clampf(v / total, 0.0, 1.0)
 	return out
 
 func _bake_detail_textures() -> void:
-	var macro_terms := [[1, 0, 1.0], [0, 1, 1.0], [2, 1, 0.72], [1, 2, 0.72], [3, 2, 0.46], [2, 3, 0.46], [5, 3, 0.24], [3, 5, 0.24]]
-	var micro_terms := [[3, 1, 1.0], [1, 4, 1.0], [5, 2, 0.70], [2, 6, 0.70], [8, 3, 0.44], [3, 9, 0.44], [11, 7, 0.22], [7, 12, 0.22]]
+	var t_start: int = Time.get_ticks_usec()
+	# КРУПНЫЕ ПЯТНА ПОРОДЫ: 4 ЯЧЕЙКИ НА ТАЙЛ 112 М -> ПЯТНА ПО 28 М, БЕЗ СЕТКИ
 	var ms: int = 128
-	var m0 := _bake_tileable_field(ms, macro_terms, 1)
-	var m1 := _bake_tileable_field(ms, macro_terms, 2)
-	var m2 := _bake_tileable_field(ms, macro_terms, 3)
-	var m3 := _bake_tileable_field(ms, macro_terms, 4)
+	var m0 := _bake_organic(ms, 4, 4, 101)
+	var m1 := _bake_organic(ms, 4, 4, 202)
+	var m2 := _bake_organic(ms, 4, 4, 303)
+	var m3 := _bake_organic(ms, 4, 4, 404)
 	var mimg := Image.create(ms, ms, true, Image.FORMAT_RGBA8)
 	for z in range(ms):
 		for x in range(ms):
 			var i: int = z * ms + x
 			mimg.set_pixel(x, z, Color(m0[i], m1[i], m2[i], m3[i]))
-	# МИП-КАРТЫ ОБЯЗАТЕЛЬНЫ: БЕЗ НИХ filter_linear_mipmap НЕ ФИЛЬТРУЕТ И ИДЁТ РЯБЬ
 	mimg.generate_mipmaps()
 	macro_tex = ImageTexture.create_from_image(mimg)
-	# 256 ВМЕСТО 192: СТЕПЕНЬ ДВОЙКИ, МИПЫ СТРОЯТСЯ КОРРЕКТНО
+	# МЕЛКАЯ ЗЕРНИСТОСТЬ: 16 ЯЧЕЕК НА ТАЙЛ 9 М -> ЗЕРНО ПО 56 СМ
 	var us: int = 256
-	var u0 := _bake_tileable_field(us, micro_terms, 11)
-	var u1 := _bake_tileable_field(us, micro_terms, 12)
-	var u2 := _bake_tileable_field(us, micro_terms, 13)
-	var u3 := _bake_tileable_field(us, micro_terms, 14)
+	var u0 := _bake_organic(us, 16, 4, 505)
+	var u1 := _bake_organic(us, 16, 4, 606)
+	var u2 := _bake_organic(us, 16, 4, 707)
+	var u3 := _bake_organic(us, 16, 4, 808)
 	var uimg := Image.create(us, us, true, Image.FORMAT_RGBA8)
 	for z in range(us):
 		for x in range(us):
@@ -1292,7 +1329,8 @@ func _bake_detail_textures() -> void:
 			uimg.set_pixel(x, z, Color(u0[i2], u1[i2], u2[i2], u3[i2]))
 	uimg.generate_mipmaps()
 	micro_tex = ImageTexture.create_from_image(uimg)
-	print("=== РЕЛЬЕФ: детализация запечена | МИП-КАРТЫ ЕСТЬ ===")
+	print("=== РЕЛЬЕФ: шум запечён за %.1f с | мипы есть | решётки нет ===" % [
+		float(Time.get_ticks_usec() - t_start) / 1000000.0])
 
 func _build_seamless_karamken() -> void:
 	map_size_meters = 61440.0
@@ -1392,7 +1430,6 @@ func _build_seamless_karamken() -> void:
 		sat_bytes = cached_sat_img.get_data()
 		sat_w = cached_sat_img.get_width()
 		sat_h = cached_sat_img.get_height()
-		# СНИМОК ТОЖЕ БЕЗ МИПОВ РОЖДАЛ РЯБЬ НА ДАЛЬНИХ СКЛОНАХ
 		cached_sat_img.generate_mipmaps()
 		cached_sat_tex = ImageTexture.create_from_image(cached_sat_img)
 		sat_tex = cached_sat_tex
@@ -1435,9 +1472,10 @@ uniform bool has_geo_tex = false;
 uniform bool is_winter = false;
 uniform float macro_tile = 112.0;
 uniform float micro_tile = 9.0;
-uniform float detail_begin = 0.20;
-uniform float detail_end = 1.60;
-uniform float bump_strength = 1.0;
+uniform float detail_begin = 0.50;
+uniform float detail_end = 6.0;
+uniform float bump_strength = 1.6;
+uniform float mottle_depth = 0.35;
 uniform vec3 trail[250];
 varying vec3 v_world;
 varying vec3 v_normal_w;
@@ -1448,10 +1486,10 @@ v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 v_normal_w = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 void fragment() {
-// МЕТРОВ НА ПИКСЕЛЬ. ГЛАВНАЯ ЗАЩИТА ОТ РЯБИ: РАБОТАЕТ НА ЛЮБОМ УГЛЕ И РАЗРЕШЕНИИ.
 float px_m = max(length(dFdx(v_world.xz)), length(dFdy(v_world.xz)));
 float fine_lod = 1.0 - smoothstep(detail_begin, detail_end, px_m);
-float mid_lod = 1.0 - smoothstep(detail_end, detail_end * 12.0, px_m);
+float geo_lod = 1.0 - smoothstep(0.30, 1.20, px_m);
+float mid_lod = 1.0 - smoothstep(detail_end, detail_end * 8.0, px_m);
 
 vec3 sat_raw = texture(sat_tex, UV).rgb;
 float blue_cast = max(0.0, sat_raw.b - max(sat_raw.r, sat_raw.g));
@@ -1459,18 +1497,20 @@ sat_raw.b -= blue_cast * 0.72;
 sat_raw.r += blue_cast * 0.12;
 float sat_luma = dot(sat_raw, vec3(0.299, 0.587, 0.114));
 vec3 sat_col = mix(vec3(sat_luma), sat_raw, 1.24) * 0.94;
+
+// ПЯТНИСТОСТЬ ИЗ ШУМА. ГЛУБИНА УМЕРЕННАЯ, ЧТОБЫ НЕ ЧИТАЛОСЬ КАК УЗОР.
 vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
-// МЕЛКАЯ ТЕКСТУРА ПЛАВНО УХОДИТ В СРЕДНЕЕ ЗНАЧЕНИЕ, КОГДА ПИКСЕЛЬ КРУПНЕЕ ЕЁ ДЕТАЛИ
 vec4 mic = mix(vec4(0.5), texture(micro_tex, v_world.xz / micro_tile), fine_lod);
+float mot = (mac.r * 0.5 + mac.g * 0.3 + mac.b * 0.2 - 0.5);
 float cam_dist = length(v_world - CAMERA_POSITION_WORLD);
-float geo_fade = (1.0 - smoothstep(60.0, 280.0, cam_dist)) * fine_lod;
+float geo_fade = (1.0 - smoothstep(60.0, 280.0, cam_dist)) * geo_lod;
 float mid_detail = (1.0 - smoothstep(220.0, 2400.0, cam_dist)) * mid_lod;
 float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
 float edge_warp = (mac.r - 0.5) * 0.18 + (mic.g - 0.5) * 0.05;
 float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
 float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
 float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
-vec3 far_col = sat_col * (0.88 + 0.20 * mac.r) * (0.92 + 0.16 * mac.g);
+vec3 far_col = sat_col * (1.0 + mot * mottle_depth);
 float mtn = smoothstep(135.0, 320.0, v_local_h);
 float mtn_crag = 0.0;
 if (mtn > 0.01) {
@@ -1519,12 +1559,12 @@ if (has_geo_tex && geo_fade > 0.01) {
 		vec3 duff = texture(tex_duff, wp * 1.15).rgb;
 		vec3 gravel = texture(tex_gravel, wp * 0.65).rgb;
 		vec3 shards_g = texture(tex_shards, wp * 0.48).rgb;
-		vec3 forest = mix(duff * vec3(0.58, 0.54, 0.44), duff * vec3(0.94, 0.86, 0.66), mac.a);
-		forest = mix(forest, vec3(0.15, 0.23, 0.11) * (0.75 + 0.5 * tussock), mac.g * 0.68);
-		forest = mix(forest, vec3(0.42, 0.45, 0.36) * (0.80 + 0.4 * tussock), mic.a * 0.62);
+		vec3 forest = mix(duff * vec3(0.72, 0.68, 0.56), duff * vec3(1.05, 0.96, 0.76), mac.a);
+		forest = mix(forest, vec3(0.17, 0.25, 0.13) * (0.80 + 0.4 * tussock), mac.g * 0.60);
+		forest = mix(forest, vec3(0.44, 0.47, 0.38) * (0.84 + 0.32 * tussock), mic.a * 0.55);
 		vec3 stony = mix(gravel, shards_g, mac.b);
 		float grav_w = clamp(mic.b * 0.78 + smoothstep(0.12, 0.32, slope + edge_warp * 0.55) * 0.55, 0.0, 0.88);
-		ground_col = mix(forest, stony * 0.88, grav_w) * (0.86 + 0.18 * tussock);
+		ground_col = mix(forest, stony * 1.02, grav_w) * (0.88 + 0.20 * tussock);
 	}
 	if (rock_mask > 0.03) {
 		vec3 slate = texture(tex_slate, wp * 0.85).rgb;
@@ -1535,9 +1575,9 @@ if (has_geo_tex && geo_fade > 0.01) {
 		vec3 base = mix(slate, shards_r, mac.b);
 		vec3 warm = mix(ochre_t, rust_t, mic.a);
 		vec3 geo_rock = mix(base, warm, 0.50 + 0.30 * mac.g);
-		geo_rock = mix(geo_rock, violet, smoothstep(0.62, 0.92, mac.a) * 0.22);
-		geo_rock *= 0.88 * (0.88 + 0.22 * mac.r);
-		rock_col = mix(far_col, geo_rock, 0.88);
+		geo_rock = mix(geo_rock, violet, smoothstep(0.62, 0.92, mac.a) * 0.18);
+		geo_rock *= 1.02 * (0.88 + 0.24 * mac.r);
+		rock_col = mix(far_col, geo_rock, 0.90);
 	}
 }
 vec3 summer_col = mix(far_col, mix(ground_col, rock_col, rock_mask), geo_fade * 0.94);
@@ -1555,18 +1595,17 @@ if (is_winter) {
 	ALBEDO = mix(winter_col, winter_col * vec3(0.76, 0.82, 0.92), ridge_c * 0.48);
 	ROUGHNESS = clamp(mix(0.86, 0.95, bare_w), 0.70, 0.98);
 	SPECULAR = 0.12 * mid_detail;
-	// РЕЛЬЕФ СНЕГА ТОЛЬКО ИЗ НИЗКОЙ ЧАСТОТЫ, БЕЗ ЯРКОСТИ АЛЬБЕДО
 	float wh = mic.r * 0.30 + mtn_crag * mtn * 0.40;
-	float wgain = 1.6 * bump_strength * fine_lod;
+	float wgain = 2.0 * bump_strength * fine_lod;
 	NORMAL_MAP = normalize(vec3(-dFdx(wh) * wgain, -dFdy(wh) * wgain, 1.0)) * 0.5 + 0.5;
-	NORMAL_MAP_DEPTH = 0.28 * fine_lod * bump_strength;
+	NORMAL_MAP_DEPTH = 0.32 * fine_lod * bump_strength;
 } else {
 	ALBEDO = summer_col;
-	// ЯРКОСТЬ АЛЬБЕДО УБРАНА ИЗ ВЫСОТЫ: ОНА ПРЕВРАЩАЛА ШУМ СНИМКА В БУГРЫ
-	float micro_h = mic.r * 0.35 + mtn_crag * mtn * 0.45;
-	float bump_gain = mix(1.1, 2.2, max(rock_mask, mtn)) * bump_strength * fine_lod;
+	// ВЫСОТА ТОЛЬКО ИЗ ШУМА. ЯРКОСТЬ АЛЬБЕДО НЕ УЧАСТВУЕТ.
+	float micro_h = mic.r * 0.40 + mtn_crag * mtn * 0.45;
+	float bump_gain = mix(1.6, 3.2, max(rock_mask, mtn)) * bump_strength * fine_lod;
 	NORMAL_MAP = normalize(vec3(-dFdx(micro_h) * bump_gain, -dFdy(micro_h) * bump_gain, 1.0)) * 0.5 + 0.5;
-	NORMAL_MAP_DEPTH = mix(0.30, 0.55, max(rock_mask, mtn)) * fine_lod * bump_strength;
+	NORMAL_MAP_DEPTH = mix(0.38, 0.68, max(rock_mask, mtn)) * fine_lod * bump_strength;
 	ROUGHNESS = clamp(mix(0.92, 0.96, rock_mask) + (mic.b - 0.5) * 0.04, 0.76, 0.98);
 	SPECULAR = mix(0.03, 0.09, rock_mask) * mid_detail;
 }
@@ -1583,6 +1622,7 @@ if (is_winter) {
 	mat.set_shader_parameter("detail_begin", detail_fade_begin_m)
 	mat.set_shader_parameter("detail_end", detail_fade_end_m)
 	mat.set_shader_parameter("bump_strength", bump_strength)
+	mat.set_shader_parameter("mottle_depth", mottle_depth)
 	var geo_pairs := [
 		["tex_duff", DUFF_TEX_PATH], ["tex_gravel", GRAVEL_TEX_PATH],
 		["tex_ochre", OCHRE_TEX_PATH], ["tex_rust", RUST_TEX_PATH],
@@ -1601,7 +1641,6 @@ if (is_winter) {
 	for i in range(250):
 		empty_trail.append(Vector3(9999.0, 0.0, 9999.0))
 	mat.set_shader_parameter("trail", empty_trail)
-	terrain_mat_ref = mat
 
 	var mi := MeshInstance3D.new()
 	mi.name = "SeamlessTerrain"
@@ -1766,8 +1805,8 @@ col += vec3(0.16, 0.18, 0.22) * sparkle;
 ALBEDO = col;
 ALPHA = v_edge_fade;
 float sh2 = mic.r * 0.30;
-NORMAL_MAP = normalize(vec3(-dFdx(sh2) * 1.0, -dFdy(sh2) * 1.0, 1.0)) * 0.5 + 0.5;
-NORMAL_MAP_DEPTH = 0.25 * fine_lod;
+NORMAL_MAP = normalize(vec3(-dFdx(sh2) * 1.2, -dFdy(sh2) * 1.2, 1.0)) * 0.5 + 0.5;
+NORMAL_MAP_DEPTH = 0.28 * fine_lod;
 ROUGHNESS = 0.84;
 SPECULAR = 0.18 * fine_lod;
 }
