@@ -7,14 +7,17 @@ extends Node3D
 		if val:
 			_build_seamless_karamken()
 
-@export var map_size_meters: float = 61440.0
-@export var realistic_height_meters: float = 1980.0
-@export var mesh_resolution: int = 768
+# РАЗМЕР МИРА ПО ГЕОГРАФИИ ТАЙЛА: zoom 11 на широте 60.332 = 9687 М.
+# РАНЬШЕ СТОЯЛО 61440 И РЕЛЬЕФ РАСТЯГИВАЛСЯ В 6.3 РАЗА -> ВСЕ СОПКИ ОДИНАКОВЫЕ.
+@export_range(2000.0, 65000.0, 100.0) var map_size_meters: float = 9687.0
+# РЕАЛЬНЫЙ ПЕРЕПАД ВЫСОТ ВНУТРИ ТАЙЛА. КОД САМ ИЗМЕРИТ КАРТУ И РАСТЯНЕТ НА ЭТОТ ПЕРЕПАД.
+@export_range(100.0, 3000.0, 10.0) var height_span_m: float = 1000.0
+@export_range(256, 2048, 128) var mesh_resolution: int = 768
 @export_range(0, 6, 1) var slope_smoothing_passes: int = 1
-@export_range(0.0, 15.0, 0.5) var peak_crag_height: float = 0.0
 @export var terrain_chunks_per_side: int = 16
-@export var ridge_relief_m: float = 46.0
-@export var couloir_depth_m: float = 30.0
+# ШУМ ТОЛЬКО КАК ШЕРОХОВАТОСТЬ ПОВЕРХ РЕАЛЬНОГО РЕЛЬЕФА, НЕ КАК ВЫДУМАННЫЕ ГОРЫ
+@export_range(0.0, 60.0, 1.0) var ridge_relief_m: float = 8.0
+@export_range(0.0, 40.0, 1.0) var couloir_depth_m: float = 5.0
 
 @export var far_forest_enabled: bool = true
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
@@ -29,12 +32,9 @@ extends Node3D
 @export_range(0.8, 4.0, 0.05) var far_spacing_mid: float = 1.60
 @export_range(0.8, 5.0, 0.05) var far_spacing_far: float = 2.20
 @export_range(1024, 4096, 512) var veg_sat_res: int = 3072
-# МЕТРОВ НА ПИКСЕЛЬ: ГДЕ МЕЛКАЯ ДЕТАЛЬ НАЧИНАЕТ ГАСНУТЬ И ГДЕ ГАСНЕТ ПОЛНОСТЬЮ
 @export_range(0.05, 3.0, 0.05) var detail_fade_begin_m: float = 0.50
 @export_range(1.0, 16.0, 0.5) var detail_fade_end_m: float = 6.0
-# СИЛА МИКРОРЕЛЬЕФА. НОЛЬ = ПЛОСКАЯ ПОВЕРХНОСТЬ БЕЗ БУГРОВ.
 @export_range(0.0, 4.0, 0.1) var bump_strength: float = 1.6
-# ГЛУБИНА ПЯТНИСТОСТИ ПОРОДЫ. БОЛЬШЕ = КОНТРАСТНЕЕ ПЯТНА, НО ВЫШЕ РИСК УЗОРА.
 @export_range(0.0, 1.0, 0.05) var mottle_depth: float = 0.35
 
 const HEIGHTMAP_PATH := "res://Heightmap/60_332_151_244_11_2048_2048_16bit.png"
@@ -108,6 +108,8 @@ var veg_w: int = 0
 var veg_h: int = 0
 var road_mask := PackedByteArray()
 var road_ready: bool = false
+var height_lo: float = 0.0
+var height_hi: float = 1.0
 
 var trail_img: Image
 var trail_tex: ImageTexture
@@ -146,9 +148,7 @@ func _ready() -> void:
 	if not root:
 		return
 	position = Vector3.ZERO
-	map_size_meters = 61440.0
-	realistic_height_meters = 1980.0
-	mesh_resolution = 768
+	# ПРИНУДИТЕЛЬНЫЕ ПЕРЕЗАПИСИ УБРАНЫ: ЗНАЧЕНИЯ ИЗ ИНСПЕКТОРА ТЕПЕРЬ РАБОТАЮТ
 	for cam: Camera3D in root.find_children("*", "Camera3D", true, false):
 		cam.far = 45000.0
 	for old_name in ["MeshInstance3D", "Terrain3D"]:
@@ -175,7 +175,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: шум вместо синусов, клетки быть не должно ===")
+	print("=== МИР КАРАМКЕНА: масштаб по географии тайла, рельеф не растянут ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -450,7 +450,7 @@ func _bake_road_mask() -> void:
 								m[gz * ROAD_DIM + gx] = 1
 	road_mask = m
 	road_ready = true
-	print("=== ДАЛЬНИЙ ЛЕС: маска дорог готова | отрезков %d | радиус %.0f м ===" % [seg_count, ROAD_HALF])
+	print("=== ДАЛЬНИЙ ЛЕС: маска дорог | отрезков %d ===" % seg_count)
 
 func _classify_forest(r: float, g: float, b: float) -> float:
 	var mx: float = maxf(r, maxf(g, b))
@@ -590,6 +590,10 @@ func _far_no_cull(mmi: MultiMeshInstance3D) -> void:
 	if "custom_aabb" in mmi.multimesh:
 		mmi.multimesh.set("custom_aabb", mmi.custom_aabb)
 
+func _far_radius() -> float:
+	# ЛЕС НЕ МОЖЕТ БЫТЬ ШИРЕ КАРТЫ
+	return minf(far_forest_km * 1000.0, map_size_meters * 0.46)
+
 func _build_far_forest_nodes() -> void:
 	var ta: Texture2D = load(LARCH_IMP_A) if ResourceLoader.exists(LARCH_IMP_A) else null
 	var tb: Texture2D = load(LARCH_IMP_B) if ResourceLoader.exists(LARCH_IMP_B) else null
@@ -613,11 +617,13 @@ func _build_far_forest_nodes() -> void:
 
 	_bake_veg_satellite()
 
-	var radius: float = far_forest_km * 1000.0
+	var radius: float = _far_radius()
 	far_bounds = radius * 2.2 + 2000.0
 	var k: float = far_wall_multiplier
-	far_tree_cap = int(330000 * k)
-	far_stlanik_cap = int(190000 * k)
+	# КОЛИЧЕСТВО ПО ПЛОЩАДИ, А НЕ ФИКСИРОВАННОЕ: ИНАЧЕ НА МАЛОЙ КАРТЕ БУДЕТ КОВЁР
+	var area_scale: float = clampf((radius * radius) / (5000.0 * 5000.0), 0.05, 4.0)
+	far_tree_cap = int(330000 * k * area_scale)
+	far_stlanik_cap = int(190000 * k * area_scale)
 
 	var mm_t := MultiMesh.new()
 	mm_t.transform_format = MultiMesh.TRANSFORM_3D
@@ -659,7 +665,7 @@ func _far_rebuild() -> void:
 	far_building = true
 	far_center = tracked_player.global_position
 	far_done.clear()
-	var radius: float = far_forest_km * 1000.0
+	var radius: float = _far_radius()
 	var center := Vector2(far_center.x, far_center.z)
 	var attempts: int = maxi(100000, far_attempts)
 	WorkerThreadPool.add_task(func() -> void:
@@ -686,7 +692,7 @@ func _band_quotas(cap: int, b_in: float, b0: float, b1: float, b2: float, tree_w
 func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool) -> void:
 	var cap: int = far_tree_cap if want_trees else far_stlanik_cap
 	var scale_r: float = radius / 5000.0
-	var b0_in: float = 200.0 if want_trees else 140.0
+	var b0_in: float = (200.0 if want_trees else 140.0) * clampf(scale_r, 0.25, 1.0)
 	var b0_out: float = 1200.0 * scale_r
 	var b1_out: float = 3000.0 * scale_r
 	var b2_out: float = radius
@@ -716,7 +722,8 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	var vw: int = veg_w
 	var vh: int = veg_h
 	var cache_ok: bool = cache.size() == INFO_FLOATS and road.size() == INFO_TOTAL
-	var max_alt: float = 860.0 if want_trees else 1100.0
+	# ГРАНИЦА ЛЕСА ПО ДОЛЕ ПЕРЕПАДА, А НЕ ПО ЗАШИТЫМ МЕТРАМ
+	var max_alt: float = height_span_m * (0.62 if want_trees else 0.80)
 	var max_slope: float = 0.30 if want_trees else 0.44
 	var floor_d: float = far_base_density
 	var veg_min: float = far_veg_min
@@ -1079,6 +1086,7 @@ func _process(delta: float) -> void:
 		t_mat.set_shader_parameter("detail_end", detail_fade_end_m)
 		t_mat.set_shader_parameter("bump_strength", bump_strength)
 		t_mat.set_shader_parameter("mottle_depth", mottle_depth)
+		t_mat.set_shader_parameter("height_span", height_span_m)
 		if winter_on and snow_patch_mat and trail_img:
 			var tr_param = t_mat.get_shader_parameter("trail")
 			if tr_param != null and tracked_player:
@@ -1096,12 +1104,12 @@ func _process(delta: float) -> void:
 			snow_patch_mat.set_shader_parameter("player_pos", tracked_player.global_position)
 	if far_trees_mat:
 		far_trees_mat.set_shader_parameter("is_winter", winter_on)
-		far_trees_mat.set_shader_parameter("fade_out", far_forest_km * 1000.0)
+		far_trees_mat.set_shader_parameter("fade_out", _far_radius())
 		far_trees_mat.set_shader_parameter("corr_a", _imp_corr(imp_info_a, IMP_ASPECT_TREE))
 		far_trees_mat.set_shader_parameter("corr_b", _imp_corr(imp_info_b, IMP_ASPECT_TREE))
 	if far_stlanik_mat:
 		far_stlanik_mat.set_shader_parameter("is_winter", winter_on)
-		far_stlanik_mat.set_shader_parameter("fade_out", far_forest_km * 850.0)
+		far_stlanik_mat.set_shader_parameter("fade_out", _far_radius() * 0.85)
 		far_stlanik_mat.set_shader_parameter("corr_a", _imp_corr(imp_info_a, IMP_ASPECT_BUSH))
 		far_stlanik_mat.set_shader_parameter("corr_b", _imp_corr(imp_info_b, IMP_ASPECT_BUSH))
 	_far_flush()
@@ -1189,29 +1197,41 @@ func _align_valley_under_zero(root: Node) -> void:
 	var mi := get_node_or_null("SeamlessTerrain") as Node3D
 	if not mi:
 		return
+	var half: float = map_size_meters * 0.5
+	var scan: float = half * 0.85
+	var step_scan: float = maxf(40.0, scan / 24.0)
 	var valley_floor_xz := Vector2.ZERO
 	var min_h: float = 99999.0
-	for gx in range(-9000, 9100, 400):
-		for gz in range(-9000, 9100, 400):
-			var h: float = _sample_surface_y(float(gx), float(gz))
+	var g: float = -scan
+	while g <= scan:
+		var g2: float = -scan
+		while g2 <= scan:
+			var h: float = _sample_surface_y(g, g2)
 			if h < min_h:
 				min_h = h
-				valley_floor_xz = Vector2(float(gx), float(gz))
+				valley_floor_xz = Vector2(g, g2)
+			g2 += step_scan
+		g += step_scan
 	var spawn_xz := valley_floor_xz
 	var best_score := -99999.0
-	var half: float = map_size_meters * 0.5
-	for dx in range(-1800, 1850, 150):
-		for dz in range(-1800, 1850, 150):
-			var cx: float = valley_floor_xz.x + float(dx)
-			var cz: float = valley_floor_xz.y + float(dz)
+	var near: float = minf(1800.0, half * 0.35)
+	var step_near: float = maxf(30.0, near / 12.0)
+	var d: float = -near
+	while d <= near:
+		var d2: float = -near
+		while d2 <= near:
+			var cx: float = valley_floor_xz.x + d
+			var cz: float = valley_floor_xz.y + d2
 			var h0: float = _sample_surface_y(cx, cz)
 			var rel_h: float = h0 - min_h
 			if rel_h < 2.0 or rel_h > 22.0:
+				d2 += step_near
 				continue
 			var hx: float = _sample_surface_y(cx + 6.0, cz)
 			var hz: float = _sample_surface_y(cx, cz + 6.0)
 			var slp: float = 1.0 - Vector3(h0 - hx, 6.0, h0 - hz).normalized().y
 			if slp > 0.09:
+				d2 += step_near
 				continue
 			var green_bonus := 0.0
 			if sat_w > 0 and sat_h > 0:
@@ -1227,6 +1247,8 @@ func _align_valley_under_zero(root: Node) -> void:
 			if score > best_score:
 				best_score = score
 				spawn_xz = Vector2(cx, cz)
+			d2 += step_near
+		d += step_near
 	terrain_offset = Vector3(-spawn_xz.x, -min_h, -spawn_xz.y)
 	mi.position = terrain_offset
 	var exact_y: float = _sample_surface_y(spawn_xz.x, spawn_xz.y) + terrain_offset.y
@@ -1238,10 +1260,7 @@ func _align_valley_under_zero(root: Node) -> void:
 			cb2.velocity = Vector3.ZERO
 			cb2.floor_max_angle = deg_to_rad(95.0)
 
-# ================= БЕСШОВНЫЙ ШУМ ВМЕСТО СИНУСОВ =================
-# СИНУСЫ С ЦЕЛЫМИ ЧАСТОТАМИ ДАЮТ РЕШЁТКУ: ДВЕ ПЕРПЕНДИКУЛЯРНЫЕ ВОЛНЫ = КЛЕТКА.
-# ЗДЕСЬ РЕШЁТЧАТЫЙ VALUE-NOISE FBM: ПЕРИОД ЦЕЛЫЙ, ЗНАЧИТ ТАЙЛ ТОЧНЫЙ,
-# НО ЗНАЧЕНИЯ СЛУЧАЙНЫЕ, ПОЭТОМУ РЕГУЛЯРНОГО УЗОРА НЕТ.
+# ================= БЕСШОВНЫЙ ШУМ =================
 
 func _hash_lat(ix: int, iy: int, sd: int) -> float:
 	var h: int = (ix * 73856093) ^ (iy * 19349663) ^ (sd * 83492791)
@@ -1293,17 +1312,12 @@ func _bake_organic(size: int, base_cells: int, octaves: int, sd: int) -> PackedF
 				var yb: int = (ya + 1) % per
 				var r0: int = ya * per
 				var r1: int = yb * per
-				var v00: float = lat[r0 + xa]
-				var v10: float = lat[r0 + xb]
-				var v01: float = lat[r1 + xa]
-				var v11: float = lat[r1 + xb]
-				v += lerpf(lerpf(v00, v10, sx), lerpf(v01, v11, sx), sy) * float(amps[o])
+				v += lerpf(lerpf(lat[r0 + xa], lat[r0 + xb], sx), lerpf(lat[r1 + xa], lat[r1 + xb], sx), sy) * float(amps[o])
 			out[z * size + x] = clampf(v / total, 0.0, 1.0)
 	return out
 
 func _bake_detail_textures() -> void:
 	var t_start: int = Time.get_ticks_usec()
-	# КРУПНЫЕ ПЯТНА ПОРОДЫ: 4 ЯЧЕЙКИ НА ТАЙЛ 112 М -> ПЯТНА ПО 28 М, БЕЗ СЕТКИ
 	var ms: int = 128
 	var m0 := _bake_organic(ms, 4, 4, 101)
 	var m1 := _bake_organic(ms, 4, 4, 202)
@@ -1316,7 +1330,6 @@ func _bake_detail_textures() -> void:
 			mimg.set_pixel(x, z, Color(m0[i], m1[i], m2[i], m3[i]))
 	mimg.generate_mipmaps()
 	macro_tex = ImageTexture.create_from_image(mimg)
-	# МЕЛКАЯ ЗЕРНИСТОСТЬ: 16 ЯЧЕЕК НА ТАЙЛ 9 М -> ЗЕРНО ПО 56 СМ
 	var us: int = 256
 	var u0 := _bake_organic(us, 16, 4, 505)
 	var u1 := _bake_organic(us, 16, 4, 606)
@@ -1329,15 +1342,11 @@ func _bake_detail_textures() -> void:
 			uimg.set_pixel(x, z, Color(u0[i2], u1[i2], u2[i2], u3[i2]))
 	uimg.generate_mipmaps()
 	micro_tex = ImageTexture.create_from_image(uimg)
-	print("=== РЕЛЬЕФ: шум запечён за %.1f с | мипы есть | решётки нет ===" % [
+	print("=== РЕЛЬЕФ: шум запечён за %.1f с ===" % [
 		float(Time.get_ticks_usec() - t_start) / 1000000.0])
 
 func _build_seamless_karamken() -> void:
-	map_size_meters = 61440.0
-	realistic_height_meters = 1480.0
-	var res: int = 768
-	mesh_resolution = res
-	notify_property_list_changed()
+	var res: int = clampi(mesh_resolution, 128, 2048)
 	var h_tex: Texture2D = load(HEIGHTMAP_PATH)
 	if not h_tex:
 		push_error("Не найден файл высот: " + HEIGHTMAP_PATH)
@@ -1345,17 +1354,45 @@ func _build_seamless_karamken() -> void:
 	var h_img: Image = h_tex.get_image()
 	if h_img.is_compressed():
 		h_img.decompress()
+	var native_w: int = h_img.get_width()
+	var native_h: int = h_img.get_height()
 	var grid_w: int = res + 1
 	baked_grid_w = grid_w
+
+	# ЗАМЕР РЕАЛЬНОГО ДИАПАЗОНА КАРТЫ ДО РЕСАЙЗА.
+	# БЕЗ НЕГО ВЫСОТЫ МОГУТ БЫТЬ СПЛЮЩЕНЫ В ЕДИНИЦЫ МЕТРОВ.
+	var probe := h_img.duplicate()
+	if maxi(native_w, native_h) > 512:
+		probe.resize(512, 512, Image.INTERPOLATE_BILINEAR)
+	var lo: float = 1.0
+	var hi: float = 0.0
+	var levels := {}
+	for py in range(probe.get_height()):
+		for px in range(probe.get_width()):
+			var r: float = probe.get_pixel(px, py).r
+			lo = minf(lo, r)
+			hi = maxf(hi, r)
+			if levels.size() < 4096:
+				levels[int(roundf(r * 65535.0))] = true
+	height_lo = lo
+	height_hi = hi
+	var span_raw: float = maxf(0.00001, hi - lo)
+	print("=== КАРТА ВЫСОТ: %dx%d | формат %d | диапазон %.5f..%.5f | уровней %d ===" % [
+		native_w, native_h, h_img.get_format(), lo, hi, levels.size()])
+	print("=== МАСШТАБ: мир %.0f м | %.1f м на вершину | перепад %.0f м ===" % [
+		map_size_meters, map_size_meters / float(res), height_span_m])
+
 	h_img.resize(grid_w, grid_w, Image.INTERPOLATE_CUBIC)
 	var raw_h := PackedFloat32Array()
 	raw_h.resize(grid_w * grid_w)
 	for z in range(grid_w):
 		for x in range(grid_w):
-			raw_h[z * grid_w + x] = h_img.get_pixel(x, z).r * realistic_height_meters
+			var r: float = h_img.get_pixel(x, z).r
+			# НОРМАЛИЗАЦИЯ: РЕАЛЬНЫЙ ДИАПАЗОН РАСТЯГИВАЕТСЯ НА ЗАДАННЫЙ ПЕРЕПАД
+			raw_h[z * grid_w + x] = clampf((r - lo) / span_raw, 0.0, 1.0) * height_span_m
 	var step: float = map_size_meters / float(res)
 	var half: float = map_size_meters * 0.5
-	var passes: int = clampi(slope_smoothing_passes, 1, 2)
+	var passes: int = clampi(slope_smoothing_passes, 0, 3)
 	for _pass in range(passes):
 		var smooth_h := raw_h.duplicate()
 		for z in range(1, grid_w - 1):
@@ -1368,34 +1405,28 @@ func _build_seamless_karamken() -> void:
 				) / 16.0
 		raw_h = smooth_h
 
+	# ШУМ — ТОЛЬКО ШЕРОХОВАТОСТЬ._AMPLITUDE В РАЗЫ МЕНЬШЕ РЕАЛЬНОГО РЕЛЬЕФА.
 	var ridge_n := FastNoiseLite.new()
 	ridge_n.seed = 771203
 	ridge_n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
 	ridge_n.fractal_type = FastNoiseLite.FRACTAL_RIDGED
-	ridge_n.fractal_octaves = 5
-	ridge_n.fractal_gain = 0.52
-	ridge_n.fractal_lacunarity = 2.15
-	ridge_n.frequency = 1.0 / 920.0
+	ridge_n.fractal_octaves = 4
+	ridge_n.fractal_gain = 0.5
+	ridge_n.frequency = 1.0 / 180.0
 
 	var crag_n := FastNoiseLite.new()
 	crag_n.seed = 449017
 	crag_n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
 	crag_n.fractal_type = FastNoiseLite.FRACTAL_RIDGED
-	crag_n.fractal_octaves = 4
-	crag_n.fractal_gain = 0.55
-	crag_n.frequency = 1.0 / 235.0
+	crag_n.fractal_octaves = 3
+	crag_n.frequency = 1.0 / 55.0
 
 	var gully_n := FastNoiseLite.new()
 	gully_n.seed = 205811
 	gully_n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
 	gully_n.fractal_type = FastNoiseLite.FRACTAL_FBM
-	gully_n.fractal_octaves = 3
-	gully_n.frequency = 1.0 / 610.0
-
-	var mass_n := FastNoiseLite.new()
-	mass_n.seed = 880301
-	mass_n.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
-	mass_n.frequency = 1.0 / 2400.0
+	gully_n.fractal_octaves = 2
+	gully_n.frequency = 1.0 / 140.0
 
 	for z in range(grid_w):
 		for x in range(grid_w):
@@ -1403,18 +1434,19 @@ func _build_seamless_karamken() -> void:
 			var wz: float = -half + z * step
 			var idx2: int = z * grid_w + x
 			var hv: float = raw_h[idx2]
-			var alt_t: float = smoothstep(105.0, 430.0, hv)
-			if alt_t > 0.001:
-				var mass: float = 0.62 + 0.62 * mass_n.get_noise_2d(wx, wz)
-				var ridge: float = ridge_n.get_noise_2d(wx, wz)
-				var crag: float = crag_n.get_noise_2d(wx, wz)
-				hv += ridge * ridge_relief_m * alt_t * mass
-				hv += crag * (ridge_relief_m * 0.24) * alt_t
-				var gv: float = gully_n.get_noise_2d(wx, wz)
-				var channel: float = pow(maxf(0.0, 1.0 - absf(gv) * 3.1), 5.0)
-				hv -= channel * couloir_depth_m * alt_t
+			# ШЕРОХОВАТОСТЬ СИЛЬНЕЕ НА КРУТЫХ СКЛОНАХ, НЕ СОЗДАЁТ НОВЫХ ГОР
+			var local_slope: float = 0.0
+			if x > 0 and x < grid_w - 1 and z > 0 and z < grid_w - 1:
+				var dxh: float = raw_h[idx2 + 1] - raw_h[idx2 - 1]
+				var dzh: float = raw_h[idx2 + grid_w] - raw_h[idx2 - grid_w]
+				local_slope = 1.0 - clampf(Vector3(-dxh, 4.0 * step, -dzh).normalized().y, 0.0, 1.0)
+			var rough: float = smoothstep(0.08, 0.35, local_slope)
+			hv += ridge_n.get_noise_2d(wx, wz) * ridge_relief_m * (0.35 + 0.65 * rough)
+			hv += crag_n.get_noise_2d(wx, wz) * ridge_relief_m * 0.30 * rough
+			var gv: float = gully_n.get_noise_2d(wx, wz)
+			hv -= pow(maxf(0.0, 1.0 - absf(gv) * 3.1), 5.0) * couloir_depth_m * rough
 			var edge_dist: float = maxf(absf(wx), absf(wz)) / half
-			hv -= smoothstep(0.94, 1.0, edge_dist) * 950.0
+			hv -= smoothstep(0.94, 1.0, edge_dist) * height_span_m * 0.55
 			raw_h[idx2] = hv
 	baked_heights = raw_h.duplicate()
 
@@ -1476,6 +1508,7 @@ uniform float detail_begin = 0.50;
 uniform float detail_end = 6.0;
 uniform float bump_strength = 1.6;
 uniform float mottle_depth = 0.35;
+uniform float height_span = 1000.0;
 uniform vec3 trail[250];
 varying vec3 v_world;
 varying vec3 v_normal_w;
@@ -1490,6 +1523,8 @@ float px_m = max(length(dFdx(v_world.xz)), length(dFdy(v_world.xz)));
 float fine_lod = 1.0 - smoothstep(detail_begin, detail_end, px_m);
 float geo_lod = 1.0 - smoothstep(0.30, 1.20, px_m);
 float mid_lod = 1.0 - smoothstep(detail_end, detail_end * 8.0, px_m);
+// ВЫСОТНЫЕ ПОРОГИ В ДОЛЯХ ПЕРЕПАДА, А НЕ В ЗАШИТЫХ МЕТРАХ
+float hn = clamp(v_local_h / max(height_span, 1.0), 0.0, 1.0);
 
 vec3 sat_raw = texture(sat_tex, UV).rgb;
 float blue_cast = max(0.0, sat_raw.b - max(sat_raw.r, sat_raw.g));
@@ -1498,7 +1533,6 @@ sat_raw.r += blue_cast * 0.12;
 float sat_luma = dot(sat_raw, vec3(0.299, 0.587, 0.114));
 vec3 sat_col = mix(vec3(sat_luma), sat_raw, 1.24) * 0.94;
 
-// ПЯТНИСТОСТЬ ИЗ ШУМА. ГЛУБИНА УМЕРЕННАЯ, ЧТОБЫ НЕ ЧИТАЛОСЬ КАК УЗОР.
 vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
 vec4 mic = mix(vec4(0.5), texture(micro_tex, v_world.xz / micro_tile), fine_lod);
 float mot = (mac.r * 0.5 + mac.g * 0.3 + mac.b * 0.2 - 0.5);
@@ -1506,12 +1540,12 @@ float cam_dist = length(v_world - CAMERA_POSITION_WORLD);
 float geo_fade = (1.0 - smoothstep(60.0, 280.0, cam_dist)) * geo_lod;
 float mid_detail = (1.0 - smoothstep(220.0, 2400.0, cam_dist)) * mid_lod;
 float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
-float edge_warp = (mac.r - 0.5) * 0.18 + (mic.g - 0.5) * 0.05;
-float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
+float edge_warp = (mac.r - 0.5) * 0.10 + (mic.g - 0.5) * 0.03;
+float high_peak = smoothstep(0.55, 0.92, hn + edge_warp * 0.10);
 float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
 float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
 vec3 far_col = sat_col * (1.0 + mot * mottle_depth);
-float mtn = smoothstep(135.0, 320.0, v_local_h);
+float mtn = smoothstep(0.14, 0.34, hn);
 float mtn_crag = 0.0;
 if (mtn > 0.01) {
 	vec4 pv = texture(macro_tex, v_world.xz / 2150.0);
@@ -1535,7 +1569,7 @@ if (mtn > 0.01) {
 	float talus = smoothstep(0.15, 0.38, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
 	prov_col = mix(prov_col, vec3(0.360, 0.338, 0.302) * (0.84 + 0.26 * pc.b), talus * 0.68);
 	float hollow = 1.0 - smoothstep(0.19, 0.45, slope);
-	float scrub = hollow * (1.0 - smoothstep(320.0, 470.0, v_local_h)) * smoothstep(0.38, 0.74, pc.g);
+	float scrub = hollow * (1.0 - smoothstep(0.34, 0.50, hn)) * smoothstep(0.38, 0.74, pc.g);
 	prov_col = mix(prov_col, mix(vec3(0.094, 0.148, 0.080), vec3(0.184, 0.236, 0.112), pc.g), scrub * 0.88);
 	prov_col = mix(prov_col, sat_col * 1.05, 0.28);
 	float pl = dot(prov_col, vec3(0.299, 0.587, 0.114));
@@ -1586,7 +1620,7 @@ if (is_winter) {
 	vec3 snow_col = mix(vec3(0.40, 0.52, 0.70), vec3(0.70, 0.79, 0.90), smoothstep(0.22, 0.54, h_snow));
 	snow_col = mix(snow_col, vec3(0.86, 0.90, 0.96), smoothstep(0.54, 0.82, h_snow));
 	float bush_mask = smoothstep(0.05, 0.16, sat_raw.g - max(sat_raw.r, sat_raw.b) * 0.96)
-		* smoothstep(25.0, 260.0, v_local_h) * (1.0 - high_peak);
+		* smoothstep(0.03, 0.28, hn) * (1.0 - high_peak);
 	vec3 bush_snow = mix(snow_col, vec3(0.14, 0.21, 0.19), bush_mask * clamp(mic.g * 1.4, 0.0, 0.78));
 	float wind_scour = clamp(max(smoothstep(0.16, 0.40, slope), high_peak * 0.94), 0.0, 1.0);
 	float bare_w = clamp(wind_scour * (0.56 + 0.62 * mac.a), 0.0, 0.96);
@@ -1601,7 +1635,6 @@ if (is_winter) {
 	NORMAL_MAP_DEPTH = 0.32 * fine_lod * bump_strength;
 } else {
 	ALBEDO = summer_col;
-	// ВЫСОТА ТОЛЬКО ИЗ ШУМА. ЯРКОСТЬ АЛЬБЕДО НЕ УЧАСТВУЕТ.
 	float micro_h = mic.r * 0.40 + mtn_crag * mtn * 0.45;
 	float bump_gain = mix(1.6, 3.2, max(rock_mask, mtn)) * bump_strength * fine_lod;
 	NORMAL_MAP = normalize(vec3(-dFdx(micro_h) * bump_gain, -dFdy(micro_h) * bump_gain, 1.0)) * 0.5 + 0.5;
@@ -1623,6 +1656,7 @@ if (is_winter) {
 	mat.set_shader_parameter("detail_end", detail_fade_end_m)
 	mat.set_shader_parameter("bump_strength", bump_strength)
 	mat.set_shader_parameter("mottle_depth", mottle_depth)
+	mat.set_shader_parameter("height_span", height_span_m)
 	var geo_pairs := [
 		["tex_duff", DUFF_TEX_PATH], ["tex_gravel", GRAVEL_TEX_PATH],
 		["tex_ochre", OCHRE_TEX_PATH], ["tex_rust", RUST_TEX_PATH],
@@ -1712,7 +1746,7 @@ if (is_winter) {
 		mi.owner = get_tree().edited_scene_root
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | снимок с мипами %s ===" % [cps * cps, "ДА" if sat_tex else "НЕТ"])
+	print("=== РЕЛЬЕФ: кусков %d | вершин %d ===" % [cps * cps, grid_w * grid_w])
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
@@ -1736,7 +1770,7 @@ uniform vec2 trail_origin = vec2(0.0);
 uniform float trail_size = 128.0;
 uniform float micro_tile = 9.0;
 uniform vec3 terrain_offset;
-uniform float map_size = 61440.0;
+uniform float map_size = 9687.0;
 uniform float grid_res = 768.0;
 uniform vec3 player_pos = vec3(0.0);
 varying float v_d;
