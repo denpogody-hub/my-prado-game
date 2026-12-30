@@ -7,6 +7,9 @@ extends Node3D
 		if val:
 			_build_seamless_karamken()
 
+# ВСЕ НАСТРОЙКИ СТАВЯТСЯ КОДОМ. ИНСПЕКТОР ТРОГАТЬ НЕ НУЖНО.
+@export var force_settings: bool = true
+
 @export_range(2000.0, 65000.0, 100.0) var map_size_meters: float = 9687.0
 @export_range(100.0, 3000.0, 10.0) var height_span_m: float = 1000.0
 @export_range(256, 2048, 128) var mesh_resolution: int = 1024
@@ -15,17 +18,13 @@ extends Node3D
 @export_range(0.0, 60.0, 1.0) var ridge_relief_m: float = 6.0
 @export_range(0.0, 40.0, 1.0) var couloir_depth_m: float = 4.0
 @export var read_png_16bit: bool = true
-
-# ЦВЕТ СОПОК. ЧЕМ ВЫШЕ, ТЕМ БОЛЬШЕ ХОЗЯИН — СНИМОК, А НЕ ЗАШИТАЯ ПАЛИТРА.
 @export_range(0.0, 1.0, 0.02) var sat_dominance: float = 0.86
-# ПАЛИТРА ПОРОДЫ ТОЛЬКО КАК ОТТЕНОК. НОЛЬ = ЧИСТЫЙ СНИМОК.
-@export_range(0.0, 1.0, 0.02) var palette_tint: float = 0.16
-# МИП-УРОВЕНЬ РЕГИОНАЛЬНОГО ЦВЕТА: БОЛЬШЕ = КРУПНЕЕ ОБЛАСТИ СВОЕГО ОТТЕНКА
+@export_range(0.0, 1.0, 0.02) var palette_tint: float = 0.0
 @export_range(1.0, 8.0, 0.5) var region_lod: float = 5.0
 
 @export var far_forest_enabled: bool = true
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
-@export_range(0.2, 3.0, 0.05) var far_wall_multiplier: float = 1.0
+@export_range(0.2, 3.0, 0.05) var far_wall_multiplier: float = 0.5
 @export var far_attempts: int = 900000
 @export_range(0.0, 1.0, 0.02) var far_base_density: float = 0.0
 @export_range(0.02, 0.60, 0.02) var far_veg_min: float = 0.18
@@ -145,6 +144,34 @@ var imp_info_a: Dictionary = {}
 var imp_info_b: Dictionary = {}
 var imp_aspect_avg: float = IMP_ASPECT_TREE
 
+# ПРИНУДИТЕЛЬНЫЕ ЗНАЧЕНИЯ. ПЕРЕКРЫВАЮТ ТО, ЧТО СОХРАНЕНО В СЦЕНЕ.
+func _apply_forced_settings() -> void:
+	if not force_settings:
+		return
+	map_size_meters = 9687.0
+	height_span_m = 1000.0
+	mesh_resolution = 1024
+	slope_smoothing_passes = 0
+	terrain_chunks_per_side = 16
+	ridge_relief_m = 6.0
+	couloir_depth_m = 4.0
+	read_png_16bit = true
+	sat_dominance = 0.86
+	palette_tint = 0.0
+	region_lod = 5.0
+	far_wall_multiplier = 0.5
+	far_base_density = 0.0
+	far_veg_min = 0.18
+	far_width_scale = 1.0
+	far_spacing_near = 1.25
+	far_spacing_mid = 1.60
+	far_spacing_far = 2.20
+	veg_sat_res = 3072
+	detail_fade_begin_m = 0.50
+	detail_fade_end_m = 6.0
+	bump_strength = 1.6
+	mottle_depth = 0.35
+
 func _ready() -> void:
 	if Engine.is_editor_hint():
 		return
@@ -152,6 +179,7 @@ func _ready() -> void:
 	if not root:
 		return
 	position = Vector3.ZERO
+	_apply_forced_settings()
 	for cam: Camera3D in root.find_children("*", "Camera3D", true, false):
 		cam.far = 45000.0
 	for old_name in ["MeshInstance3D", "Terrain3D"]:
@@ -178,7 +206,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: цвет сопок от снимка, палитра только оттенок ===")
+	print("=== МИР КАРАМКЕНА: настройки принудительно из кода ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -737,6 +765,7 @@ func _build_far_forest_nodes() -> void:
 		imp_aspect_avg = ab
 	else:
 		imp_aspect_avg = IMP_ASPECT_TREE
+	print("=== ИМПОСТОРЫ: A пропорции %.2f | B пропорции %.2f ===" % [aa, ab])
 	_bake_veg_satellite()
 	var radius: float = _far_radius()
 	far_bounds = radius * 2.2 + 2000.0
@@ -844,6 +873,11 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	var max_slope: float = 0.30 if want_trees else 0.44
 	var floor_d: float = far_base_density
 	var veg_min: float = far_veg_min
+	var rej_photo: int = 0
+	var rej_road: int = 0
+	var rej_slope: int = 0
+	var rej_alt: int = 0
+	var rej_water: int = 0
 
 	for _i in range(attempts):
 		if accepted >= cap:
@@ -867,15 +901,18 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 			continue
 		var veg: float = _veg_at(lx, lz, vbytes, vw, vh)
 		if veg < veg_min:
+			rej_photo += 1
 			continue
 		if rmask_ok:
 			var rgx: int = int((wx + ROAD_HALF) / ROAD_STEP)
 			var rgz: int = int((wz + ROAD_HALF) / ROAD_STEP)
 			if rgx >= 0 and rgx < ROAD_DIM and rgz >= 0 and rgz < ROAD_DIM:
 				if rmask[rgz * ROAD_DIM + rgx] != 0:
+					rej_road += 1
 					continue
 		var gy: float = _sample_surface_y(lx, lz) + oy
 		if gy <= -400.0 or gy > max_alt:
+			rej_alt += 1
 			continue
 		var slope: float = 0.0
 		if cache_ok and absf(wx) < INFO_HALF and absf(wz) < INFO_HALF:
@@ -883,16 +920,19 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 			var gz: int = clampi(int((wz + INFO_HALF) / INFO_STEP), 0, INFO_DIM - 1)
 			var cell: int = gz * INFO_DIM + gx
 			if road[cell] != 0:
+				rej_road += 1
 				continue
 			slope = cache[cell * 6 + 0]
 		else:
 			var hx2: float = _sample_surface_y(lx + 5.0, lz) + oy
-			var hz2: float = _sample_surface_y(lx, lz + 5.0, ) + oy
+			var hz2: float = _sample_surface_y(lx, lz + 5.0) + oy
 			slope = 1.0 - clampf(Vector3(gy - hx2, 5.0, gy - hz2).normalized().y, 0.0, 1.0)
 		if slope > max_slope:
+			rej_slope += 1
 			continue
 		if lakes_manager and is_instance_valid(lakes_manager):
 			if bool(lakes_manager.call("is_point_in_lake", wx, wz, 10.0)):
+				rej_water += 1
 				continue
 		var alt_fade: float = 1.0 - smoothstep(max_alt * 0.80, max_alt, gy)
 		var chance: float = clampf(floor_d + (1.0 - floor_d) * veg, 0.0, 1.0) * alt_fade
@@ -909,7 +949,12 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 		placed[band] += 1
 
 	far_mutex.lock()
-	far_done.append({"trees": want_trees, "buf": buf, "count": accepted, "step": tree_w * far_spacing_near})
+	far_done.append({
+		"trees": want_trees, "buf": buf, "count": accepted,
+		"step": tree_w * far_spacing_near,
+		"photo": rej_photo, "road": rej_road, "slope": rej_slope,
+		"alt": rej_alt, "water": rej_water
+	})
 	far_mutex.unlock()
 
 func _far_flush() -> void:
@@ -939,6 +984,10 @@ func _far_flush() -> void:
 		mmi.visible = true
 		print("=== ДАЛЬНИЙ ЛЕС: %s %d шт | шаг %.1f м ===" % [
 			"лиственница" if want_trees else "стланик", cnt, float(j.get("step", 0.0))])
+		print("=== ОТСЕВ %s: снимок %d | дорога %d | крутизна %d | высота %d | вода %d ===" % [
+			"лиственница" if want_trees else "стланик",
+			int(j.get("photo", 0)), int(j.get("road", 0)), int(j.get("slope", 0)),
+			int(j.get("alt", 0)), int(j.get("water", 0))])
 	far_ready = true
 	far_building = false
 
@@ -1440,6 +1489,7 @@ func _bake_detail_textures() -> void:
 		float(Time.get_ticks_usec() - t_start) / 1000000.0])
 
 func _build_seamless_karamken() -> void:
+	_apply_forced_settings()
 	var res: int = clampi(mesh_resolution, 128, 2048)
 	var grid_w: int = res + 1
 	baked_grid_w = grid_w
@@ -1617,16 +1667,14 @@ uniform float detail_end = 6.0;
 uniform float bump_strength = 1.6;
 uniform float mottle_depth = 0.35;
 uniform float height_span = 1000.0;
-// ЦВЕТ: СНИМОК — ХОЗЯИН, ПАЛИТРА — ОТТЕНОК
 uniform float sat_dominance = 0.86;
-uniform float palette_tint = 0.16;
+uniform float palette_tint = 0.0;
 uniform float region_lod = 5.0;
 uniform vec3 trail[250];
 varying vec3 v_world;
 varying vec3 v_normal_w;
 varying float v_local_h;
 
-// УБИРАЕМ СИНИЙ УКЛОН СНИМКА И ПОДНИМАЕМ НАСЫЩЕННОСТЬ
 vec3 sat_fix(vec3 c) {
 	float bc = max(0.0, c.b - max(c.r, c.g));
 	c.b -= bc * 0.72;
@@ -1648,7 +1696,6 @@ void fragment() {
 	float mid_lod = 1.0 - smoothstep(detail_end, detail_end * 8.0, px_m);
 	float hn = clamp(v_local_h / max(height_span, 1.0), 0.0, 1.0);
 
-	// ДВА МАСШТАБА СНИМКА. РЕГИОНАЛЬНЫЙ НЕПОВТОРЯЮЩИЙСЯ — КАЖДЫЙ МАССИВ СВОЙ.
 	vec3 sat_col = sat_fix(texture(sat_tex, UV).rgb);
 	vec3 sat_reg = sat_fix(textureLod(sat_tex, UV, region_lod).rgb);
 	vec3 sat_mid = sat_fix(textureLod(sat_tex, UV, max(0.0, region_lod * 0.5)).rgb);
@@ -1665,7 +1712,6 @@ void fragment() {
 	float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
 	float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
 
-	// ОСНОВА ЦВЕТА — СНИМОК В ДВУХ МАСШТАБАХ, БЕЗ ПОВТОРА ПЛИТКИ
 	vec3 far_col = mix(sat_mid, sat_col, 0.62) * (1.0 + mot * mottle_depth * 0.5);
 
 	float mtn = smoothstep(0.10, 0.30, hn);
@@ -1674,8 +1720,6 @@ void fragment() {
 		vec4 pf = texture(macro_tex, v_world.xz / 132.0);
 		vec4 pc = mix(vec4(0.5), texture(micro_tex, v_world.xz / 31.0), mid_lod);
 
-		// ПАЛИТРА ПОРОДЫ. ВЕСА ОТ РЕГИОНАЛЬНОГО ЦВЕТА САМОГО МАССИВА,
-		// А НЕ ОТ ПОВТОРЯЮЩЕЙСЯ ПЛИТКИ. РЫЖИЙ МАССИВ -> РЫЖАЯ ПОРОДА.
 		float warm_bias = clamp((sat_reg.r - sat_reg.b) * 2.6 + 0.35, 0.0, 1.0);
 		float green_bias = clamp((sat_reg.g - sat_reg.r) * 3.0, 0.0, 1.0);
 		float dark_bias = 1.0 - smoothstep(0.16, 0.46, dot(sat_reg, vec3(0.299, 0.587, 0.114)));
@@ -1687,7 +1731,6 @@ void fragment() {
 		rock_pal = mix(rock_pal, c_green, green_bias * 0.75);
 		rock_pal *= 0.80 + 0.34 * dark_bias;
 
-		// ХОЗЯИН — СНИМОК. ПАЛИТРА ЛИШЬ ПРИДАЁТ ПОРОДЕ ХАРАКТЕР.
 		vec3 prov_col = mix(sat_reg, sat_col, 0.55);
 		prov_col = mix(prov_col, rock_pal, palette_tint);
 		prov_col = mix(prov_col, sat_col, sat_dominance * 0.45);
@@ -1695,7 +1738,6 @@ void fragment() {
 		mtn_crag = pc.g * 0.55 + pf.g * 0.45;
 		prov_col *= 0.84 + 0.26 * mtn_crag;
 
-		// ГРЕБНИ И ОСЫПИ — ОТ РЕАЛЬНОГО РЕЛЬЕФА, У КАЖДОГО МАССИВА СВОИ
 		float crest = smoothstep(0.40, 0.72, slope);
 		prov_col = mix(prov_col, prov_col * 1.14 + vec3(0.020), crest * 0.34);
 		float talus = smoothstep(0.15, 0.38, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
@@ -1704,7 +1746,6 @@ void fragment() {
 		float scrub = hollow * (1.0 - smoothstep(0.34, 0.50, hn)) * smoothstep(0.38, 0.74, pc.g);
 		prov_col = mix(prov_col, mix(vec3(0.094, 0.148, 0.080), vec3(0.184, 0.236, 0.112), pc.g), scrub * 0.70);
 
-		// ЭКСПОЗИЦИЯ СКЛОНА: СЕВЕРНЫЕ И ЮЖНЫЕ РАЗНЫЕ, ЭТО НЕ ПОВТОРЯЕТСЯ
 		vec2 sdir = normalize(v_normal_w.xz + vec2(0.0001, 0.0001));
 		float aspect_sun = dot(sdir, normalize(vec2(0.55, 0.72))) * 0.5 + 0.5;
 		prov_col *= mix(0.86, 1.14, aspect_sun);
@@ -1712,7 +1753,6 @@ void fragment() {
 		prov_col *= 0.84 + 0.24 * sunf;
 		prov_col = mix(prov_col, prov_col * vec3(0.80, 0.86, 0.98), (1.0 - sunf) * 0.28);
 
-		// БЕЛЁСЫЕ ЗАПЛАТКИ СНИМКА ГАСЯТСЯ В КАМЕНЬ
 		float pl = dot(prov_col, vec3(0.299, 0.587, 0.114));
 		float pmx = max(prov_col.r, max(prov_col.g, prov_col.b));
 		float pmn = min(prov_col.r, min(prov_col.g, prov_col.b));
@@ -1747,7 +1787,6 @@ void fragment() {
 			vec3 ochre_t = texture(tex_ochre, wp * 0.90).rgb;
 			vec3 rust_t = texture(tex_rust, wp * 0.90).rgb;
 			vec3 violet = texture(tex_violet, wp * 0.85).rgb;
-			// СМЕСЬ ПОРОД ЗАВИСИТ ОТ ЦВЕТА МАССИВА, А НЕ ОТ ПЛИТКИ
 			float wb = clamp((sat_reg.r - sat_reg.b) * 2.6 + 0.35, 0.0, 1.0);
 			float gb = clamp((sat_reg.g - sat_reg.r) * 3.0, 0.0, 1.0);
 			vec3 cool = mix(slate, shards_r, 0.35 + 0.35 * mac.b);
