@@ -10,7 +10,6 @@ extends Node3D
 @export var force_settings: bool = true
 @export var map_size_meters: float = 61440.0
 @export var height_scale_m: float = 1480.0
-# ЭРОЗИЯ: ГЛУБИНА ПРОМОИН ПО ЛИНИЯМ СТОКА И ЧАСТОТА БОРОЗД ВДОЛЬ СКЛОНА
 @export_range(0.0, 60.0, 1.0) var channel_depth_m: float = 22.0
 @export_range(0.0, 30.0, 0.5) var rill_depth_m: float = 7.0
 @export_range(8.0, 120.0, 2.0) var rill_spacing_m: float = 26.0
@@ -71,7 +70,6 @@ const IMP_SCAN_SIDE := 256
 const IMP_ALPHA_CUT := 0.35
 const IMP_WHITE_CUT := 0.88
 
-# СЕТКА ПЕРЕМЕННОЙ ГУСТОТЫ: 4 М У НОГ, 640 М НА ГОРИЗОНТЕ
 const LOD_N := 96
 const LOD_CELLS := [4.0, 16.0, 64.0, 256.0, 640.0]
 const FLOW_DIM := 512
@@ -86,13 +84,14 @@ var terrain_ready: bool = false
 
 var lod_nodes: Array[MeshInstance3D] = []
 var lod_centers: Array[Vector2] = []
-var lod_dirty: Array[bool] = []
 var terrain_root: Node3D
 var terrain_mat: ShaderMaterial
 var col_body: StaticBody3D
 var col_shape: HeightMapShape3D
 var col_node: CollisionShape3D
 var col_center := Vector2(1e9, 1e9)
+var col_offset := Vector3(1e9, 1e9, 1e9)
+var col_dbg: int = 0
 
 var cached_sat_tex: Texture2D
 var sat_bytes := PackedByteArray()
@@ -155,7 +154,6 @@ var imp_aspect_avg: float = IMP_ASPECT_TREE
 
 var rill_noise: FastNoiseLite
 var micro_noise: FastNoiseLite
-var mass_noise: FastNoiseLite
 
 func _apply_forced() -> void:
 	if not force_settings:
@@ -225,9 +223,9 @@ func _rebuild_all() -> void:
 	terrain_ready = true
 	info_built_seg = -1
 	far_ready = false
-	print("=== МИР: сетка 4/16/64/256/640 м | эрозия по стоку | породы Mountain ===")
+	print("=== МИР: LOD 4/16/64/256/640 | коллизия по центру игрока ===")
 
-# ================= ВЫСОТЫ ИЗ СУЩЕСТВУЮЩЕЙ КАРТЫ =================
+# ================= ВЫСОТЫ =================
 
 func _load_dem() -> void:
 	var t: Texture2D = load(HEIGHTMAP_PATH)
@@ -254,10 +252,6 @@ func _load_dem() -> void:
 	micro_noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
 	micro_noise.fractal_octaves = 3
 	micro_noise.frequency = 1.0 / 11.0
-	mass_noise = FastNoiseLite.new()
-	mass_noise.seed = 880301
-	mass_noise.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
-	mass_noise.frequency = 1.0 / 2400.0
 	print("=== КАРТА: %dx%d загружена ===" % [dem_w, dem_h])
 
 func _dem_bilinear(u: float, v: float) -> float:
@@ -279,8 +273,6 @@ func _base_h(lx: float, lz: float) -> float:
 	var half: float = map_size_meters * 0.5
 	return _dem_bilinear((lx + half) / map_size_meters, (lz + half) / map_size_meters) * height_scale_m
 
-# ================= СТОК ВОДЫ: НАСТОЯЩИЕ ЛИНИИ ПРОМОИН =================
-
 func _bake_flow() -> void:
 	if dem_w < 2:
 		return
@@ -293,8 +285,7 @@ func _bake_flow() -> void:
 	for z in range(FLOW_DIM):
 		var v: float = float(z) / float(FLOW_DIM - 1)
 		for x in range(FLOW_DIM):
-			var u: float = float(x) / float(FLOW_DIM - 1)
-			var h: float = _dem_bilinear(u, v) * height_scale_m
+			var h: float = _dem_bilinear(float(x) / float(FLOW_DIM - 1), v) * height_scale_m
 			hs[z * FLOW_DIM + x] = h
 			hmin = minf(hmin, h)
 			hmax = maxf(hmax, h)
@@ -330,7 +321,7 @@ func _bake_flow() -> void:
 			if x == 0 or z == 0 or x == FLOW_DIM - 1 or z == FLOW_DIM - 1:
 				continue
 			var best: int = -1
-			var bestdrop: float = 0.0
+			var bd: float = 0.0
 			for dz in range(-1, 2):
 				for dx in range(-1, 2):
 					if dx == 0 and dz == 0:
@@ -338,8 +329,8 @@ func _bake_flow() -> void:
 					var j: int = (z + dz) * FLOW_DIM + (x + dx)
 					var d: float = cell_m * sqrt(float(dx * dx + dz * dz))
 					var drop: float = (hs[i2] - hs[j]) / d
-					if drop > bestdrop:
-						bestdrop = drop
+					if drop > bd:
+						bd = drop
 						best = j
 			down[i2] = best
 	var acc := PackedFloat32Array()
@@ -376,31 +367,25 @@ func _flow_at(lx: float, lz: float) -> float:
 	var r1: int = y1 * FLOW_DIM
 	return lerpf(lerpf(flow_vals[r0 + x0], flow_vals[r0 + x1], tx), lerpf(flow_vals[r1 + x0], flow_vals[r1 + x1], tx), ty)
 
-# ИТОГОВАЯ ВЫСОТА: КАРТА МИНУС ПРОМОИНЫ ПО СТОКУ, МИНУС БОРОЗДЫ ВДОЛЬ СКЛОНА
 func _terrain_h(lx: float, lz: float) -> float:
 	var b: float = _base_h(lx, lz)
 	var e: float = 40.0
 	var gx: float = (_base_h(lx + e, lz) - _base_h(lx - e, lz)) / (2.0 * e)
 	var gz: float = (_base_h(lx, lz + e) - _base_h(lx, lz - e)) / (2.0 * e)
 	var g: float = sqrt(gx * gx + gz * gz)
-	var slope_t: float = smoothstep(0.05, 0.30, g)
+	var st: float = smoothstep(0.05, 0.30, g)
 	var h: float = b
-	if slope_t > 0.001 and g > 0.0001:
+	if st > 0.001 and g > 0.0001:
 		var dx: float = -gx / g
 		var dz: float = -gz / g
-		var px: float = -dz
-		var pz: float = dx
-		var along: float = rill_spacing_m * 8.0
-		var u: float = (lx * dx + lz * dz) / along
-		var v: float = (lx * px + lz * pz) / rill_spacing_m
-		var nv: float = rill_noise.get_noise_2d(u, v)
-		var groove: float = pow(maxf(0.0, 1.0 - absf(nv) * 2.1), 2.0)
+		var u: float = (lx * dx + lz * dz) / (rill_spacing_m * 8.0)
+		var v: float = (lx * -dz + lz * dx) / rill_spacing_m
+		var groove: float = pow(maxf(0.0, 1.0 - absf(rill_noise.get_noise_2d(u, v)) * 2.1), 2.0)
 		var chan: float = smoothstep(0.52, 0.90, _flow_at(lx, lz))
-		h -= (groove * rill_depth_m + chan * channel_depth_m) * slope_t
-	h += micro_noise.get_noise_2d(lx, lz) * micro_relief_m * (0.35 + 0.65 * slope_t)
+		h -= (groove * rill_depth_m + chan * channel_depth_m) * st
+	h += micro_noise.get_noise_2d(lx, lz) * micro_relief_m * (0.35 + 0.65 * st)
 	var half: float = map_size_meters * 0.5
-	var edge: float = maxf(absf(lx), absf(lz)) / half
-	h -= smoothstep(0.94, 1.0, edge) * 950.0
+	h -= smoothstep(0.94, 1.0, maxf(absf(lx), absf(lz)) / half) * 950.0
 	return h
 
 func _sample_surface_y(wx: float, wz: float) -> float:
@@ -420,21 +405,19 @@ func get_terrain_sample_info(world_x: float, world_z: float) -> Dictionary:
 			var gx: int = clampi(int((world_x + INFO_HALF) / INFO_STEP), 0, INFO_DIM - 1)
 			var gz: int = clampi(int((world_z + INFO_HALF) / INFO_STEP), 0, INFO_DIM - 1)
 			var cell: int = gz * INFO_DIM + gx
-			var base: int = cell * 6
+			var bi: int = cell * 6
 			if info_road[cell] != 0:
 				return {"y": -999.0, "slope": 1.0, "valley": 0.0, "rock": 1.0, "normal": Vector3.UP, "is_road": true}
-			return {"y": h0, "slope": info_cache[base], "valley": info_cache[base + 1],
-				"rock": info_cache[base + 2],
-				"normal": Vector3(info_cache[base + 3], info_cache[base + 4], info_cache[base + 5]),
-				"is_road": false}
+			return {"y": h0, "slope": info_cache[bi], "valley": info_cache[bi + 1], "rock": info_cache[bi + 2],
+				"normal": Vector3(info_cache[bi + 3], info_cache[bi + 4], info_cache[bi + 5]), "is_road": false}
 	var e: float = 4.0
 	var hx: float = _terrain_h(lx + e, lz) + terrain_offset.y
 	var hz: float = _terrain_h(lx, lz + e) + terrain_offset.y
 	var nrm: Vector3 = Vector3(h0 - hx, e, h0 - hz).normalized()
-	var slope: float = 1.0 - clampf(nrm.y, 0.0, 1.0)
-	return {"y": h0, "slope": slope, "valley": 0.0, "rock": smoothstep(0.20, 0.44, slope), "normal": nrm, "is_road": false}
+	var sl: float = 1.0 - clampf(nrm.y, 0.0, 1.0)
+	return {"y": h0, "slope": sl, "valley": 0.0, "rock": smoothstep(0.20, 0.44, sl), "normal": nrm, "is_road": false}
 
-# ================= СЕТКА ПЕРЕМЕННОЙ ГУСТОТЫ =================
+# ================= LOD =================
 
 func _build_lod_nodes() -> void:
 	if terrain_root and is_instance_valid(terrain_root):
@@ -444,7 +427,6 @@ func _build_lod_nodes() -> void:
 	add_child(terrain_root)
 	lod_nodes.clear()
 	lod_centers.clear()
-	lod_dirty.clear()
 	for i in range(LOD_CELLS.size()):
 		var mi := MeshInstance3D.new()
 		mi.name = "LOD_%d" % i
@@ -454,7 +436,6 @@ func _build_lod_nodes() -> void:
 		terrain_root.add_child(mi)
 		lod_nodes.append(mi)
 		lod_centers.append(Vector2(1e9, 1e9))
-		lod_dirty.append(true)
 	_update_lod(Vector3.ZERO, true)
 
 func _lod_cell(i: int) -> float:
@@ -465,14 +446,12 @@ func _update_lod(p: Vector3, force: bool) -> void:
 	var lz: float = p.z - terrain_offset.z
 	for i in range(lod_nodes.size()):
 		var cell: float = _lod_cell(i)
-		var cx: float
-		var cz: float
-		if i == lod_nodes.size() - 1:
-			cx = 0.0
-			cz = 0.0
-		else:
-			cx = roundf(lx / cell) * cell
-			cz = roundf(lz / cell) * cell
+		var snap: float = cell * 2.0
+		var cx: float = 0.0
+		var cz: float = 0.0
+		if i < lod_nodes.size() - 1:
+			cx = roundf(lx / snap) * snap
+			cz = roundf(lz / snap) * snap
 		if not force and lod_centers[i] == Vector2(cx, cz):
 			continue
 		lod_centers[i] = Vector2(cx, cz)
@@ -484,12 +463,14 @@ func _build_ring(idx: int, cx: float, cz: float) -> void:
 	var half_ext: float = cell * float(n) * 0.5
 	var hole_half: float = 0.0
 	if idx > 0:
-		hole_half = _lod_cell(idx - 1) * float(n) * 0.5
+		var ic: float = _lod_cell(idx - 1)
+		# ДЫРКА МЕНЬШЕ ВНУТРЕННЕГО КОЛЬЦА НА 4 ЯЧЕЙКИ: ГАРАНТИРОВАННОЕ ПЕРЕКРЫТИЕ
+		hole_half = maxf(0.0, ic * float(n) * 0.5 - ic * 4.0)
+	var gw: int = n + 1
 	var verts := PackedVector3Array()
 	var norms := PackedVector3Array()
 	var uvs := PackedVector2Array()
 	var inds := PackedInt32Array()
-	var gw: int = n + 1
 	verts.resize(gw * gw)
 	norms.resize(gw * gw)
 	uvs.resize(gw * gw)
@@ -500,21 +481,19 @@ func _build_ring(idx: int, cx: float, cz: float) -> void:
 			var wx: float = cx - half_ext + float(x) * cell
 			var wz: float = cz - half_ext + float(z) * cell
 			var h: float = _terrain_h(wx, wz)
-			var hx: float = _terrain_h(wx + e, wz)
-			var hz: float = _terrain_h(wx, wz + e)
 			var i: int = z * gw + x
 			verts[i] = Vector3(wx, h, wz)
-			norms[i] = Vector3(h - hx, e, h - hz).normalized()
+			norms[i] = Vector3(h - _terrain_h(wx + e, wz), e, h - _terrain_h(wx, wz + e)).normalized()
 			uvs[i] = Vector2((wx + half) / map_size_meters, (wz + half) / map_size_meters)
-	var skip_lo: int = -1
-	var skip_hi: int = -1
+	var slo: int = -1
+	var shi: int = -1
 	if hole_half > 0.0:
 		var hc: int = int(roundf(hole_half / cell))
-		skip_lo = n / 2 - hc
-		skip_hi = n / 2 + hc
+		slo = n / 2 - hc
+		shi = n / 2 + hc
 	for z in range(n):
 		for x in range(n):
-			if skip_lo >= 0 and x >= skip_lo and x < skip_hi and z >= skip_lo and z < skip_hi:
+			if slo >= 0 and x >= slo and x < shi and z >= slo and z < shi:
 				continue
 			var i0: int = z * gw + x
 			var i1: int = i0 + 1
@@ -522,8 +501,7 @@ func _build_ring(idx: int, cx: float, cz: float) -> void:
 			var i3: int = i2 + 1
 			inds.append(i0); inds.append(i1); inds.append(i2)
 			inds.append(i1); inds.append(i3); inds.append(i2)
-	# ЮБКА ПО КРАЮ: ПРЯЧЕТ ЩЕЛИ МЕЖДУ УРОВНЯМИ
-	var skirt: float = cell * 3.0
+	var skirt: float = cell * 2.0
 	var edges: Array = []
 	for x in range(n):
 		edges.append([x, x + 1])
@@ -538,16 +516,13 @@ func _build_ring(idx: int, cx: float, cz: float) -> void:
 		var b: int = int(ed[1])
 		var va: Vector3 = verts[a]
 		var vb: Vector3 = verts[b]
-		var na: Vector3 = norms[a]
-		var ua: Vector2 = uvs[a]
-		var ub: Vector2 = uvs[b]
-		var base_i: int = verts.size()
+		var bi2: int = verts.size()
 		verts.append(Vector3(va.x, va.y - skirt, va.z))
 		verts.append(Vector3(vb.x, vb.y - skirt, vb.z))
-		norms.append(na); norms.append(na)
-		uvs.append(ua); uvs.append(ub)
-		inds.append(a); inds.append(b); inds.append(base_i)
-		inds.append(b); inds.append(base_i + 1); inds.append(base_i)
+		norms.append(norms[a]); norms.append(norms[a])
+		uvs.append(uvs[a]); uvs.append(uvs[b])
+		inds.append(a); inds.append(b); inds.append(bi2)
+		inds.append(b); inds.append(bi2 + 1); inds.append(bi2)
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = verts
@@ -559,32 +534,42 @@ func _build_ring(idx: int, cx: float, cz: float) -> void:
 	lod_nodes[idx].mesh = am
 	lod_nodes[idx].position = Vector3.ZERO
 
+# ================= КОЛЛИЗИЯ =================
+# HeightMapShape3D УЖЕ ЦЕНТРИРОВАН В НУЛЕ. НИКАКИХ СДВИГОВ НА ПОЛОВИНУ РАЗМЕРА.
+
 func _build_collision() -> void:
 	if col_body and is_instance_valid(col_body):
 		col_body.queue_free()
 	col_body = StaticBody3D.new()
 	col_body.name = "TerrainCollision"
+	col_body.collision_layer = 1
+	col_body.collision_mask = 1
 	col_node = CollisionShape3D.new()
 	col_shape = HeightMapShape3D.new()
 	col_shape.map_width = COL_N
 	col_shape.map_depth = COL_N
-	col_shape.map_data = PackedFloat32Array()
-	col_shape.map_data.resize(COL_N * COL_N)
+	var init := PackedFloat32Array()
+	init.resize(COL_N * COL_N)
+	col_shape.map_data = init
 	col_node.shape = col_shape
 	col_node.scale = Vector3(COL_CELL, 1.0, COL_CELL)
 	col_body.add_child(col_node)
 	add_child(col_body)
 	col_center = Vector2(1e9, 1e9)
+	col_offset = Vector3(1e9, 1e9, 1e9)
 
 func _update_collision(p: Vector3) -> void:
+	if col_shape == null:
+		return
 	var lx: float = p.x - terrain_offset.x
 	var lz: float = p.z - terrain_offset.z
-	var snap: float = COL_CELL * 8.0
+	var snap: float = 16.0
 	var cx: float = roundf(lx / snap) * snap
 	var cz: float = roundf(lz / snap) * snap
-	if col_center == Vector2(cx, cz):
+	if col_center == Vector2(cx, cz) and col_offset == terrain_offset:
 		return
 	col_center = Vector2(cx, cz)
+	col_offset = terrain_offset
 	var data := PackedFloat32Array()
 	data.resize(COL_N * COL_N)
 	var off: float = COL_CELL * float(COL_N - 1) * 0.5
@@ -592,7 +577,24 @@ func _update_collision(p: Vector3) -> void:
 		for x in range(COL_N):
 			data[z * COL_N + x] = _terrain_h(cx - off + float(x) * COL_CELL, cz - off + float(z) * COL_CELL)
 	col_shape.map_data = data
-	col_body.position = Vector3(cx + terrain_offset.x - off, terrain_offset.y, cz + terrain_offset.z - off)
+	col_body.position = Vector3(cx + terrain_offset.x, terrain_offset.y, cz + terrain_offset.z)
+	if col_dbg < 3:
+		col_dbg += 1
+		var under: float = _terrain_h(lx, lz) + terrain_offset.y
+		print("=== КОЛЛИЗИЯ: центр (%.0f, %.0f) | покрытие +-%.0f м | земля под игроком %.1f ===" % [
+			col_body.position.x, col_body.position.z, off, under])
+
+# СТРАХОВКА: ЕСЛИ ПРОВалился БОЛЕЕ ЧЕМ НА 6 М — ВЕРНУТЬ НА ПОВЕРХНОСТЬ
+func _guard_player(p: Vector3) -> void:
+	var lx: float = p.x - terrain_offset.x
+	var lz: float = p.z - terrain_offset.z
+	var surf: float = _terrain_h(lx, lz) + terrain_offset.y
+	if p.y < surf - 6.0:
+		tracked_player.global_position = Vector3(p.x, surf + 1.6, p.z)
+		if tracked_player is CharacterBody3D:
+			(tracked_player as CharacterBody3D).velocity = Vector3.ZERO
+		col_center = Vector2(1e9, 1e9)
+		_update_collision(tracked_player.global_position)
 
 func _align_spawn() -> void:
 	var root := get_tree().current_scene
@@ -619,11 +621,12 @@ func _align_spawn() -> void:
 	tracked_player = _find_player_node(root)
 	if tracked_player:
 		var y: float = _terrain_h(best.x, best.y) + terrain_offset.y
-		tracked_player.global_position = Vector3(0.0, y + 1.5, 0.0)
+		tracked_player.global_position = Vector3(0.0, y + 1.6, 0.0)
 		if tracked_player is CharacterBody3D:
 			(tracked_player as CharacterBody3D).velocity = Vector3.ZERO
 			(tracked_player as CharacterBody3D).floor_max_angle = deg_to_rad(95.0)
 	col_center = Vector2(1e9, 1e9)
+	col_offset = Vector3(1e9, 1e9, 1e9)
 	_update_lod(Vector3.ZERO, true)
 	_update_collision(Vector3.ZERO)
 
@@ -771,7 +774,6 @@ uniform float rock_scale = 26.0;
 varying vec3 v_world;
 varying vec3 v_nrm;
 varying float v_h;
-
 vec3 sat_fix(vec3 c) {
 	float bc = max(0.0, c.b - max(c.r, c.g));
 	c.b -= bc * 0.72;
@@ -792,7 +794,7 @@ void vertex() {
 void fragment() {
 	float px_m = max(length(dFdx(v_world.xz)), length(dFdy(v_world.xz)));
 	float fine = 1.0 - smoothstep(detail_begin, detail_end, px_m);
-	float geo = (1.0 - smoothstep(0.25, 1.60, px_m));
+	float geo = 1.0 - smoothstep(0.25, 1.60, px_m);
 	float mid = 1.0 - smoothstep(detail_end, detail_end * 9.0, px_m);
 	float hn = clamp(v_h / max(height_ref, 1.0), 0.0, 1.0);
 	vec3 sat = sat_fix(texture(sat_tex, UV).rgb);
@@ -807,7 +809,6 @@ void fragment() {
 	float peak = smoothstep(0.32, 0.66, hn);
 	float rock_mask = clamp(max(steep, peak * 0.85), 0.0, 1.0);
 	vec3 col = mix(sat_reg, sat, 0.60) * (1.0 + mot * mottle_depth);
-	// ПОРОДА: КАЖДЫЙ МАССИВ СВОЯ ИЗ 9, ВЫБОР ПО РЕГИОНУ, НЕ ПОВТОРЯЕТСЯ
 	vec2 reg = floor(v_world.xz / 1900.0);
 	float rh = fract(sin(dot(reg, vec2(12.9898, 78.233))) * 43758.5453);
 	float ridx = floor(rh * 9.0);
@@ -989,9 +990,7 @@ func _update_snow(p: Vector3) -> void:
 		var lz: float = cz - terrain_offset.z
 		for z in range(129):
 			for x in range(129):
-				var wx: float = lx - 64.0 + float(x)
-				var wz: float = lz - 64.0 + float(z)
-				snow_h_img.set_pixel(x, z, Color(_terrain_h(wx, wz) + terrain_offset.y, 0, 0, 1))
+				snow_h_img.set_pixel(x, z, Color(_terrain_h(lx - 64.0 + float(x), lz - 64.0 + float(z)) + terrain_offset.y, 0, 0, 1))
 		snow_h_tex.update(snow_h_img)
 		snow_patch_mat.set_shader_parameter("patch_center", Vector2(lx, lz))
 	snow_patch.global_position = Vector3(cx, 0.0, cz)
@@ -1013,7 +1012,7 @@ func _rebuild_trail(trail: PackedVector3Array, center: Vector3) -> void:
 	trail_tex.update(trail_img)
 	snow_patch_mat.set_shader_parameter("trail_origin", trail_origin)
 
-# ================= КЭШ РАСТИТЕЛЬНОСТИ =================
+# ================= КЭШ =================
 
 func _seg_count() -> int:
 	if paths_manager and is_instance_valid(paths_manager) and "cached_segments" in paths_manager:
@@ -1094,15 +1093,9 @@ func _bake_info(seg: int) -> void:
 			var lx: float = wx - terrain_offset.x
 			var lz: float = wz - terrain_offset.z
 			var h0: float = _terrain_h(lx, lz)
-			var hx: float = _terrain_h(lx + 6.0, lz)
-			var hz: float = _terrain_h(lx, lz + 6.0)
-			var nrm := Vector3(h0 - hx, 6.0, h0 - hz).normalized()
+			var nrm := Vector3(h0 - _terrain_h(lx + 6.0, lz), 6.0, h0 - _terrain_h(lx, lz + 6.0)).normalized()
 			var slope: float = 1.0 - clampf(nrm.y, 0.0, 1.0)
-			var hn: float = _terrain_h(lx, lz - 200.0)
-			var hs: float = _terrain_h(lx, lz + 200.0)
-			var hw2: float = _terrain_h(lx - 200.0, lz)
-			var he: float = _terrain_h(lx + 200.0, lz)
-			var dep: float = (hn + hs + hw2 + he) * 0.25 - h0
+			var dep: float = (_terrain_h(lx, lz - 200.0) + _terrain_h(lx, lz + 200.0) + _terrain_h(lx - 200.0, lz) + _terrain_h(lx + 200.0, lz)) * 0.25 - h0
 			var valley: float = clampf((1.0 - smoothstep(0.04, 0.16, slope)) * smoothstep(-0.5, 12.0, dep), 0.0, 1.0)
 			var chan: float = _flow_at(lx, lz)
 			tmp[bi] = slope
@@ -1471,8 +1464,7 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 		var lz := wz - oz
 		if maxf(absf(lx), absf(lz)) > safe:
 			continue
-		var veg := _veg_at(lx, lz)
-		if veg < far_veg_min:
+		if _veg_at(lx, lz) < far_veg_min:
 			continue
 		if rok:
 			var rgx := int((wx + ROAD_HALF) / ROAD_STEP)
@@ -1500,6 +1492,7 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 		if lakes_manager and is_instance_valid(lakes_manager):
 			if bool(lakes_manager.call("is_point_in_lake", wx, wz, 10.0)):
 				continue
+		var veg := _veg_at(lx, lz)
 		var fade := 1.0 - smoothstep(malt * 0.80, malt, gy)
 		if rng.randf() > clampf(far_base_density + (1.0 - far_base_density) * veg, 0.0, 1.0) * fade:
 			continue
@@ -1753,8 +1746,10 @@ func _process(delta: float) -> void:
 		if r: tracked_player = _find_player_node(r)
 		return
 	var p := tracked_player.global_position
-	_update_lod(p, false)
+	_guard_player(p)
+	p = tracked_player.global_position
 	_update_collision(p)
+	_update_lod(p, false)
 	var winter := false
 	if terrain_mat:
 		var w = terrain_mat.get_shader_parameter("is_winter")
