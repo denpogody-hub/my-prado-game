@@ -15,6 +15,8 @@ extends Node3D
 @export var terrain_chunks_per_side: int = 16
 @export var ridge_relief_m: float = 46.0
 @export var couloir_depth_m: float = 30.0
+# РОДНОЕ РАЗРЕШЕНИЕ СНИМКА, НЕ БОЛЬШЕ ЭТОГО. 2048 = 30 М/ПИКСЕЛЬ = МЫЛО.
+@export_range(1024, 8192, 512) var sat_display_res: int = 4096
 
 @export var far_forest_enabled: bool = true
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
@@ -169,7 +171,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: горы — СЫРОЕ ФОТО БЕЗ СВETA, земля освещена отдельно ===")
+	print("=== МИР КАРАМКЕНА: снимок в родном разрешении, свет един для фото и земли ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -991,7 +993,8 @@ func _process(delta: float) -> void:
 		terrain_mat_ref = t_mat
 		var w_param = t_mat.get_shader_parameter("is_winter")
 		winter_on = bool(w_param) if w_param != null else false
-		# СВЕТ ДЛЯ БЛИЖНЕЙ ЗЕМЛИ. ДАЛЬНИЕ ГОРЫ НЕ ОСВЕЩАЮТСЯ — ФОТО УЖЕ СО СВЕТОМ.
+		# ОДИН И ТОТ ЖЕ СВЕТ ДЛЯ ФОТО И ДЛЯ ЗЕМЛИ. РАНЬШЕ ФОТО БЫЛО В ПОЛДНЕ,
+		# А ЗЕМЛЯ В РАССВЕТЕ — ОТСЮДА ЧЁРНЫЙ ПЕРЕДНИЙ ПЛАН И МУТНЫЙ ФОН.
 		if sun_ref and is_instance_valid(sun_ref):
 			t_mat.set_shader_parameter("sun_dir", -sun_ref.global_transform.basis.z.normalized())
 			t_mat.set_shader_parameter("sun_power", clampf(sun_ref.light_energy, 0.0, 1.25))
@@ -1295,19 +1298,29 @@ func _build_seamless_karamken() -> void:
 	var sat_path: String = FAST_SAT_PATH if ResourceLoader.exists(FAST_SAT_PATH) else FALLBACK_SAT_PATH
 	var sat_tex: Texture2D = load(sat_path)
 	if sat_tex:
-		cached_sat_tex = sat_tex
 		cached_sat_img = sat_tex.get_image()
 		if cached_sat_img.is_compressed():
 			cached_sat_img.decompress()
-		cached_sat_img.resize(2048, 2048, Image.INTERPOLATE_LANCZOS)
+		var nat_w: int = cached_sat_img.get_width()
+		var nat_h: int = cached_sat_img.get_height()
+		# КОПИЯ 2048 ТОЛЬКО ДЛЯ ПОИСКА ЗЕЛЕНИ И ТОЧКИ СТАРТА — ЭКОНОМИМ ПАМЯТЬ
+		var small := cached_sat_img.duplicate()
+		small.resize(2048, 2048, Image.INTERPOLATE_LANCZOS)
+		small.convert(Image.FORMAT_RGBA8)
+		sat_bytes = small.get_data()
+		sat_w = small.get_width()
+		sat_h = small.get_height()
+		# НА ГОРЫ — РОДНОЕ РАЗРЕШЕНИЕ, НЕ РЕЖЕМ ДО 2048
+		var disp: int = mini(clampi(sat_display_res, 1024, 8192), maxi(nat_w, nat_h))
+		if disp != maxi(nat_w, nat_h):
+			cached_sat_img.resize(disp, disp, Image.INTERPOLATE_LANCZOS)
 		cached_sat_img.convert(Image.FORMAT_RGBA8)
-		sat_bytes = cached_sat_img.get_data()
-		sat_w = cached_sat_img.get_width()
-		sat_h = cached_sat_img.get_height()
 		cached_sat_img.generate_mipmaps()
 		cached_sat_tex = ImageTexture.create_from_image(cached_sat_img)
 		sat_tex = cached_sat_tex
-		print("=== СНИМОК НА ГОРАХ: %s | %dx%d ===" % [sat_path, sat_w, sat_h])
+		print("=== СНИМОК: файл %dx%d → на горы %dx%d | %.1f м на пиксель ===" % [
+			nat_w, nat_h, cached_sat_img.get_width(), cached_sat_img.get_height(),
+			map_size_meters / float(maxi(1, cached_sat_img.get_width()))])
 	for old in get_children():
 		if old.name == "SeamlessTerrain":
 			remove_child(old)
@@ -1332,7 +1345,7 @@ func _build_seamless_karamken() -> void:
 	var sh := Shader.new()
 	sh.code = """
 shader_type spatial;
-// UNSHADED: ФОТО СО СПУТНИКА УЖЕ СОДЕРЖИТ СОЛНЦЕ. ВТОРОЙ РАЗ НЕ ОСВЕЩАЕМ.
+// UNSHADED: ФОТО УЖЕ СО СВОИМ СОЛНЦЕМ. ВТОРОЙ РАЗ НЕ ОСВЕЩАЕМ.
 render_mode unshaded, blend_mix, depth_draw_opaque, cull_back, fog_disabled;
 uniform sampler2D sat_tex : source_color, filter_linear_mipmap_anisotropic, repeat_disable;
 uniform sampler2D macro_tex : filter_linear_mipmap, repeat_enable;
@@ -1361,7 +1374,6 @@ v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 v_normal_w = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 void fragment() {
-// СЫРОЕ ФОТО. НИКАКОЙ ОБРАБОТКИ ЦВЕТА.
 vec3 photo = texture(sat_tex, UV).rgb;
 vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
 vec4 mic = texture(micro_tex, v_world.xz / micro_tile);
@@ -1373,7 +1385,6 @@ float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
 float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
 float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
 
-// БЛИЖНЯЯ ЗЕМЛЯ: ТВОИ ТЕКСТУРЫ.
 vec3 ground_col = photo;
 vec3 rock_col = photo;
 if (has_geo_tex && geo_fade > 0.01) {
@@ -1418,11 +1429,13 @@ if (is_winter) {
 	near_col = mix(bush_snow, rock_col * 0.76, bare_w);
 }
 
-// СВЕТ ТОЛЬКО ДЛЯ БЛИЖНЕЙ ЗЕМЛИ. ГОРЫ = ФОТО КАК ЕСТЬ.
+// ВРЕМЯ СУТОК ОДИНАКОВОЕ ДЛЯ ФОТО И ДЛЯ ЗЕМЛИ. НИКОГДА НЕ ЧЕРНЕЕТ В НОЛЬ.
+float pw = clamp(sun_power, 0.0, 1.25);
+float day = 0.38 + 0.62 * clamp(pw, 0.0, 1.0);
 float lam = clamp(dot(normalize(v_normal_w), normalize(sun_dir)), 0.0, 1.0);
-float amb = 0.16 + 0.26 * clamp(sun_power, 0.0, 1.0);
-vec3 lit_near = near_col * (sun_tint * sun_power * lam + vec3(amb));
-ALBEDO = mix(photo, lit_near, geo_fade);
+float amb = 0.34 + 0.30 * clamp(pw, 0.0, 1.0);
+vec3 lit_near = near_col * (sun_tint * pw * lam * 0.75 + vec3(amb));
+ALBEDO = mix(photo * day * mix(vec3(1.0), sun_tint, 0.35), lit_near, geo_fade);
 }
 """
 	var mat := ShaderMaterial.new()
@@ -1523,7 +1536,7 @@ ALBEDO = mix(photo, lit_near, geo_fade);
 		mi.owner = get_tree().edited_scene_root
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | горы UNSHADED, фото без второго света ===" % (cps * cps))
+	print("=== РЕЛЬЕФ: кусков %d | горы UNSHADED, свет един ===" % (cps * cps))
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
