@@ -88,6 +88,8 @@ var lakes_manager: Node3D
 var terrain_offset := Vector3.ZERO
 var macro_tex: ImageTexture
 var micro_tex: ImageTexture
+var sun_ref: DirectionalLight3D
+var terrain_mat_ref: ShaderMaterial
 
 var info_cache := PackedFloat32Array()
 var info_road := PackedByteArray()
@@ -142,6 +144,7 @@ func _ready() -> void:
 	mesh_resolution = 768
 	for cam: Camera3D in root.find_children("*", "Camera3D", true, false):
 		cam.far = 45000.0
+	sun_ref = root.find_child("DirectionalLight3D", true, false) as DirectionalLight3D
 	for old_name in ["MeshInstance3D", "Terrain3D"]:
 		var old_n := root.get_node_or_null(old_name)
 		if old_n and old_n is Node3D:
@@ -166,7 +169,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: горы — САМО ФОТО со спутника, лес по снимку ===")
+	print("=== МИР КАРАМКЕНА: горы — СЫРОЕ ФОТО БЕЗ СВETA, земля освещена отдельно ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -376,7 +379,6 @@ func _imp_corr(info: Dictionary, base: float) -> float:
 		return 1.0
 	return clampf(a / base * far_width_scale, 0.15, 8.0)
 
-# ВОДА, СНЕГ, КАМЕНЬ, ПЕСОК, КРЫШИ -> ЛЕСА НЕТ. ТЁМНАЯ КРОНА -> ЛЕС ЕСТЬ.
 func _classify(r: float, g: float, b: float) -> float:
 	var mx := maxf(r, maxf(g, b))
 	var mn := minf(r, minf(g, b))
@@ -986,8 +988,14 @@ func _process(delta: float) -> void:
 	var winter_on := false
 	if terrain and terrain.material_override is ShaderMaterial:
 		var t_mat := terrain.material_override as ShaderMaterial
+		terrain_mat_ref = t_mat
 		var w_param = t_mat.get_shader_parameter("is_winter")
 		winter_on = bool(w_param) if w_param != null else false
+		# СВЕТ ДЛЯ БЛИЖНЕЙ ЗЕМЛИ. ДАЛЬНИЕ ГОРЫ НЕ ОСВЕЩАЮТСЯ — ФОТО УЖЕ СО СВЕТОМ.
+		if sun_ref and is_instance_valid(sun_ref):
+			t_mat.set_shader_parameter("sun_dir", -sun_ref.global_transform.basis.z.normalized())
+			t_mat.set_shader_parameter("sun_power", clampf(sun_ref.light_energy, 0.0, 1.25))
+			t_mat.set_shader_parameter("sun_tint", sun_ref.light_color)
 		if winter_on and snow_patch_mat and trail_img:
 			var tr_param = t_mat.get_shader_parameter("trail")
 			if tr_param != null and tracked_player:
@@ -1177,22 +1185,24 @@ func _bake_detail_textures() -> void:
 	var m1 := _bake_tileable_field(ms, macro_terms, 2)
 	var m2 := _bake_tileable_field(ms, macro_terms, 3)
 	var m3 := _bake_tileable_field(ms, macro_terms, 4)
-	var mimg := Image.create(ms, ms, false, Image.FORMAT_RGBA8)
+	var mimg := Image.create(ms, ms, true, Image.FORMAT_RGBA8)
 	for z in range(ms):
 		for x in range(ms):
 			var i: int = z * ms + x
 			mimg.set_pixel(x, z, Color(m0[i], m1[i], m2[i], m3[i]))
+	mimg.generate_mipmaps()
 	macro_tex = ImageTexture.create_from_image(mimg)
 	var us: int = 192
 	var u0 := _bake_tileable_field(us, micro_terms, 11)
 	var u1 := _bake_tileable_field(us, micro_terms, 12)
 	var u2 := _bake_tileable_field(us, micro_terms, 13)
 	var u3 := _bake_tileable_field(us, micro_terms, 14)
-	var uimg := Image.create(us, us, false, Image.FORMAT_RGBA8)
+	var uimg := Image.create(us, us, true, Image.FORMAT_RGBA8)
 	for z in range(us):
 		for x in range(us):
 			var i2: int = z * us + x
 			uimg.set_pixel(x, z, Color(u0[i2], u1[i2], u2[i2], u3[i2]))
+	uimg.generate_mipmaps()
 	micro_tex = ImageTexture.create_from_image(uimg)
 	print("=== РЕЛЬЕФ: детализация запечена ===")
 
@@ -1294,8 +1304,10 @@ func _build_seamless_karamken() -> void:
 		sat_bytes = cached_sat_img.get_data()
 		sat_w = cached_sat_img.get_width()
 		sat_h = cached_sat_img.get_height()
+		cached_sat_img.generate_mipmaps()
 		cached_sat_tex = ImageTexture.create_from_image(cached_sat_img)
 		sat_tex = cached_sat_tex
+		print("=== СНИМОК НА ГОРАХ: %s | %dx%d ===" % [sat_path, sat_w, sat_h])
 	for old in get_children():
 		if old.name == "SeamlessTerrain":
 			remove_child(old)
@@ -1320,7 +1332,8 @@ func _build_seamless_karamken() -> void:
 	var sh := Shader.new()
 	sh.code = """
 shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_back, diffuse_burley, specular_schlick_ggx;
+// UNSHADED: ФОТО СО СПУТНИКА УЖЕ СОДЕРЖИТ СОЛНЦЕ. ВТОРОЙ РАЗ НЕ ОСВЕЩАЕМ.
+render_mode unshaded, blend_mix, depth_draw_opaque, cull_back, fog_disabled;
 uniform sampler2D sat_tex : source_color, filter_linear_mipmap_anisotropic, repeat_disable;
 uniform sampler2D macro_tex : filter_linear_mipmap, repeat_enable;
 uniform sampler2D micro_tex : filter_linear_mipmap, repeat_enable;
@@ -1335,6 +1348,9 @@ uniform bool has_geo_tex = false;
 uniform bool is_winter = false;
 uniform float macro_tile = 112.0;
 uniform float micro_tile = 9.0;
+uniform vec3 sun_dir = vec3(0.55, 0.42, 0.72);
+uniform float sun_power = 1.0;
+uniform vec3 sun_tint : source_color = vec3(1.0, 1.0, 1.0);
 uniform vec3 trail[250];
 varying vec3 v_world;
 varying vec3 v_normal_w;
@@ -1345,32 +1361,21 @@ v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 v_normal_w = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
 void fragment() {
-vec3 sat_raw = texture(sat_tex, UV).rgb;
-float blue_cast = max(0.0, sat_raw.b - max(sat_raw.r, sat_raw.g));
-sat_raw.b -= blue_cast * 0.72;
-sat_raw.r += blue_cast * 0.12;
+// СЫРОЕ ФОТО. НИКАКОЙ ОБРАБОТКИ ЦВЕТА.
+vec3 photo = texture(sat_tex, UV).rgb;
 vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
 vec4 mic = texture(micro_tex, v_world.xz / micro_tile);
 float cam_dist = length(v_world - CAMERA_POSITION_WORLD);
 float geo_fade = 1.0 - smoothstep(60.0, 280.0, cam_dist);
-float mid_detail = 1.0 - smoothstep(220.0, 2400.0, cam_dist);
 float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
 float edge_warp = (mac.r - 0.5) * 0.18 + (mic.g - 0.5) * 0.05;
 float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
 float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
 float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
-// СОПКИ И ГОРЫ — САМО ФОТО СО СПУТНИКА. БЕЗ ПАЛИТРЫ, БЕЗ ОСВЕТЛЕНИЯ, БЕЗ СНЕГА.
-vec3 far_col = sat_raw;
-float mtn = smoothstep(135.0, 320.0, v_local_h);
-float mtn_crag = 0.0;
-if (mtn > 0.01) {
-	vec4 pf = texture(macro_tex, v_world.xz / 132.0);
-	vec4 pc = texture(micro_tex, v_world.xz / 31.0);
-	mtn_crag = pc.g * 0.55 + pf.g * 0.45;
-}
-far_col = mix(far_col, vec3(0.50, 0.55, 0.58), smoothstep(1600.0, 17000.0, cam_dist) * 0.30);
-vec3 ground_col = far_col;
-vec3 rock_col = far_col;
+
+// БЛИЖНЯЯ ЗЕМЛЯ: ТВОИ ТЕКСТУРЫ.
+vec3 ground_col = photo;
+vec3 rock_col = photo;
 if (has_geo_tex && geo_fade > 0.01) {
 	vec2 wp = v_world.xz + (mac.ba - 0.5) * 16.0;
 	float tussock = mic.r;
@@ -1396,36 +1401,28 @@ if (has_geo_tex && geo_fade > 0.01) {
 		vec3 geo_rock = mix(base, warm, 0.50 + 0.30 * mac.g);
 		geo_rock = mix(geo_rock, violet, smoothstep(0.62, 0.92, mac.a) * 0.22);
 		geo_rock *= 0.86 * (0.84 + 0.30 * mac.r);
-		rock_col = mix(far_col, geo_rock, 0.88);
+		rock_col = mix(photo, geo_rock, 0.88);
 	}
 }
-vec3 summer_col = mix(far_col, mix(ground_col, rock_col, rock_mask), geo_fade * 0.94);
+vec3 near_col = mix(ground_col, rock_col, rock_mask);
+
 if (is_winter) {
 	float h_snow = clamp(mac.b * 0.45 + mac.r * 0.35 + mic.r * 0.20, 0.0, 1.0);
 	vec3 snow_col = mix(vec3(0.40, 0.52, 0.70), vec3(0.70, 0.79, 0.90), smoothstep(0.22, 0.54, h_snow));
 	snow_col = mix(snow_col, vec3(0.86, 0.90, 0.96), smoothstep(0.54, 0.82, h_snow));
-	float bush_mask = smoothstep(0.05, 0.16, sat_raw.g - max(sat_raw.r, sat_raw.b) * 0.96)
+	float bush_mask = smoothstep(0.05, 0.16, photo.g - max(photo.r, photo.b) * 0.96)
 		* smoothstep(25.0, 260.0, v_local_h) * (1.0 - high_peak);
 	vec3 bush_snow = mix(snow_col, vec3(0.14, 0.21, 0.19), bush_mask * clamp(mic.g * 1.4, 0.0, 0.78));
 	float wind_scour = clamp(max(smoothstep(0.16, 0.40, slope), high_peak * 0.94), 0.0, 1.0);
 	float bare_w = clamp(wind_scour * (0.56 + 0.62 * mac.a), 0.0, 0.96);
-	vec3 winter_col = mix(bush_snow, rock_col * 0.76, bare_w);
-	float ridge_c = smoothstep(0.10, 0.45, slope);
-	ALBEDO = mix(winter_col, winter_col * vec3(0.76, 0.82, 0.92), ridge_c * 0.48);
-	ROUGHNESS = clamp(mix(0.86, 0.95, bare_w), 0.70, 0.98);
-	SPECULAR = 0.12 * mid_detail;
-	float wh = mic.r * 0.20 + mtn_crag * mtn * 0.55;
-	NORMAL_MAP = normalize(vec3(-dFdx(wh) * 3.0, -dFdy(wh) * 3.0, 1.0)) * 0.5 + 0.5;
-	NORMAL_MAP_DEPTH = 0.34 * max(geo_fade, mtn * 0.7);
-} else {
-	ALBEDO = summer_col;
-	float micro_h = mic.r * 0.20 + mtn_crag * mtn * 0.66 + dot(summer_col, vec3(0.299, 0.587, 0.114)) * 0.55;
-	float bump_gain = mix(2.8, 6.6, max(rock_mask, mtn)) * (0.40 + 0.60 * mid_detail);
-	NORMAL_MAP = normalize(vec3(-dFdx(micro_h) * bump_gain, -dFdy(micro_h) * bump_gain, 1.0)) * 0.5 + 0.5;
-	NORMAL_MAP_DEPTH = mix(0.45, 0.95, max(rock_mask, mtn)) * (0.40 + 0.60 * mid_detail);
-	ROUGHNESS = clamp(mix(0.92, 0.96, rock_mask) + (mic.b - 0.5) * 0.05, 0.76, 0.98);
-	SPECULAR = mix(0.03, 0.09, rock_mask) * mid_detail;
+	near_col = mix(bush_snow, rock_col * 0.76, bare_w);
 }
+
+// СВЕТ ТОЛЬКО ДЛЯ БЛИЖНЕЙ ЗЕМЛИ. ГОРЫ = ФОТО КАК ЕСТЬ.
+float lam = clamp(dot(normalize(v_normal_w), normalize(sun_dir)), 0.0, 1.0);
+float amb = 0.16 + 0.26 * clamp(sun_power, 0.0, 1.0);
+vec3 lit_near = near_col * (sun_tint * sun_power * lam + vec3(amb));
+ALBEDO = mix(photo, lit_near, geo_fade);
 }
 """
 	var mat := ShaderMaterial.new()
@@ -1454,6 +1451,7 @@ if (is_winter) {
 	for i in range(250):
 		empty_trail.append(Vector3(9999.0, 0.0, 9999.0))
 	mat.set_shader_parameter("trail", empty_trail)
+	terrain_mat_ref = mat
 
 	var mi := MeshInstance3D.new()
 	mi.name = "SeamlessTerrain"
@@ -1525,7 +1523,7 @@ if (is_winter) {
 		mi.owner = get_tree().edited_scene_root
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | горы — САМО ФОТО со спутника ===" % (cps * cps))
+	print("=== РЕЛЬЕФ: кусков %d | горы UNSHADED, фото без второго света ===" % (cps * cps))
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
