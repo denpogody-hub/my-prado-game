@@ -166,7 +166,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: дальний лес по снимку, ширина по дереву ===")
+	print("=== МИР КАРАМКЕНА: цвет сопок со снимка, лес по снимку ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -317,7 +317,7 @@ func invalidate_vegetation_cache() -> void:
 	info_built_seg = -1
 	far_ready = false
 
-# ================= ДАЛЬНИЙ ЛЕС: как настраивали =================
+# ================= ДАЛЬНИЙ ЛЕС: наша настройка =================
 
 func _make_unit_billboard() -> ArrayMesh:
 	var st := SurfaceTool.new()
@@ -376,6 +376,7 @@ func _imp_corr(info: Dictionary, base: float) -> float:
 		return 1.0
 	return clampf(a / base * far_width_scale, 0.15, 8.0)
 
+# ВОДА, СНЕГ, КАМЕНЬ, ПЕСОК, КРЫШИ -> ЛЕСА НЕТ. ТЁМНАЯ КРОНА -> ЛЕС ЕСТЬ.
 func _classify(r: float, g: float, b: float) -> float:
 	var mx := maxf(r, maxf(g, b))
 	var mn := minf(r, minf(g, b))
@@ -429,10 +430,12 @@ func _bake_veg_sat() -> void:
 	veg_bytes = img.get_data()
 	veg_w = img.get_width()
 	veg_h = img.get_height()
+	print("=== ДАЛЬНИЙ ЛЕС: снимок посадки %d x %d ===" % [veg_w, veg_h])
 
 func _bake_roads() -> void:
 	var m := PackedByteArray()
 	m.resize(ROAD_TOTAL)
+	var cnt: int = 0
 	if paths_manager and is_instance_valid(paths_manager) and "cached_segments" in paths_manager:
 		var segs: Array = paths_manager.get("cached_segments")
 		if segs != null:
@@ -445,6 +448,7 @@ func _bake_roads() -> void:
 				var hw: float = float(s.get("half_w", 6.0)) + 9.0
 				var steps: int = maxi(1, int(ceilf(a.distance_to(b) / (ROAD_STEP * 0.5))))
 				var pad: int = int(ceilf(hw / ROAD_STEP)) + 1
+				cnt += 1
 				for k in range(steps + 1):
 					var p: Vector2 = a.lerp(b, float(k) / float(steps))
 					var cx: int = int((p.x + ROAD_HALF) / ROAD_STEP)
@@ -459,6 +463,7 @@ func _bake_roads() -> void:
 							if cc.distance_to(Geometry2D.get_closest_point_to_segment(cc, a, b)) <= hw + ROAD_STEP * 0.72:
 								m[gz * ROAD_DIM + gx] = 1
 	road_mask = m
+	print("=== ДАЛЬНИЙ ЛЕС: маска дорог | отрезков %d ===" % cnt)
 
 func _far_shader(ta: Texture2D, tb: Texture2D, fia: float, fib: float, fo: float, base: float) -> ShaderMaterial:
 	var sh := Shader.new()
@@ -537,6 +542,8 @@ void fragment() {
 func _far_no_cull(m: MultiMeshInstance3D) -> void:
 	m.ignore_occlusion_culling = true
 	m.extra_cull_margin = 16384.0
+	m.visibility_range_end = 0.0
+	m.visibility_range_begin = 0.0
 	m.custom_aabb = AABB(Vector3(-far_bounds, -2000, -far_bounds), Vector3(far_bounds * 2, 4500, far_bounds * 2))
 	if "custom_aabb" in m.multimesh:
 		m.multimesh.set("custom_aabb", m.custom_aabb)
@@ -648,8 +655,11 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 	var rm := road_mask
 	var cok := cache.size() == INFO_FLOATS and road.size() == INFO_TOTAL
 	var rok := rm.size() == ROAD_TOTAL
-	var malt := realistic_height_meters * (0.62 if trees else 0.80)
+	var malt := 860.0 if trees else 1100.0
 	var mslp: float = 0.34 if trees else 0.46
+	var rej_photo := 0
+	var rej_road := 0
+	var rej_water := 0
 	for _i in range(attempts):
 		if acc >= cap:
 			break
@@ -668,12 +678,14 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 			continue
 		var veg := _veg_at(lx, lz)
 		if veg < far_veg_min:
+			rej_photo += 1
 			continue
 		if rok:
 			var rgx := int((wx + ROAD_HALF) / ROAD_STEP)
 			var rgz := int((wz + ROAD_HALF) / ROAD_STEP)
 			if rgx >= 0 and rgx < ROAD_DIM and rgz >= 0 and rgz < ROAD_DIM:
 				if rm[rgz * ROAD_DIM + rgx] != 0:
+					rej_road += 1
 					continue
 		var gy := _sample_surface_y(lx, lz) + oy
 		if gy <= -400.0 or gy > malt:
@@ -684,6 +696,7 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 			var gz := clampi(int((wz + INFO_HALF) / INFO_STEP), 0, INFO_DIM - 1)
 			var cl := gz * INFO_DIM + gx
 			if road[cl] != 0:
+				rej_road += 1
 				continue
 			sl = cache[cl * 6]
 		else:
@@ -694,6 +707,7 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 			continue
 		if lakes_manager and is_instance_valid(lakes_manager):
 			if bool(lakes_manager.call("is_point_in_lake", wx, wz, 10.0)):
+				rej_water += 1
 				continue
 		var fade := 1.0 - smoothstep(malt * 0.80, malt, gy)
 		if rng.randf() > clampf(far_base_density + (1.0 - far_base_density) * veg, 0.0, 1.0) * fade:
@@ -706,7 +720,8 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 		acc += 1
 		placed[band] += 1
 	far_mutex.lock()
-	far_done.append({"trees": trees, "buf": buf, "count": acc})
+	far_done.append({"trees": trees, "buf": buf, "count": acc,
+		"photo": rej_photo, "road": rej_road, "water": rej_water})
 	far_mutex.unlock()
 
 func _far_flush() -> void:
@@ -735,10 +750,12 @@ func _far_flush() -> void:
 		_far_no_cull(m)
 		m.visible = true
 		print("=== ДАЛЬНИЙ ЛЕС: %s %d шт ===" % ["лиственница" if trees else "стланик", cnt])
+		print("=== ОТСЕВ: снимок %d | дорога %d | вода %d ===" % [
+			int(j.get("photo", 0)), int(j.get("road", 0)), int(j.get("water", 0))])
 	far_ready = true
 	far_building = false
 
-# ================= остальное — твоё, без изменений =================
+# ================= остальное — твоё =================
 
 func _stream_start() -> void:
 	var root := get_tree().current_scene
@@ -1349,7 +1366,6 @@ float mtn = smoothstep(135.0, 320.0, v_local_h);
 float mtn_crag = 0.0;
 if (mtn > 0.01) {
 	vec4 pv = texture(macro_tex, v_world.xz / 2150.0);
-	vec4 pm = texture(macro_tex, v_world.xz / 530.0);
 	vec4 pf = texture(macro_tex, v_world.xz / 132.0);
 	vec4 pc = texture(micro_tex, v_world.xz / 31.0);
 	float w_rust  = smoothstep(0.34, 0.66, pv.r);
@@ -1365,19 +1381,17 @@ if (mtn > 0.01) {
 	mtn_crag = pc.g * 0.55 + pf.g * 0.45;
 	prov_col *= 0.70 + 0.62 * mtn_crag;
 	float crest = smoothstep(0.40, 0.72, slope);
-	prov_col = mix(prov_col, prov_col * 1.32 + vec3(0.035), crest * 0.55);
+	prov_col = mix(prov_col, prov_col * 1.10 + vec3(0.018), crest * 0.30);
 	float talus = smoothstep(0.15, 0.38, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
 	prov_col = mix(prov_col, vec3(0.400, 0.375, 0.335) * (0.80 + 0.42 * pc.b), talus * 0.72);
 	float hollow = 1.0 - smoothstep(0.19, 0.45, slope);
 	float scrub = hollow * (1.0 - smoothstep(320.0, 470.0, v_local_h)) * smoothstep(0.38, 0.74, pc.g);
 	prov_col = mix(prov_col, mix(vec3(0.094, 0.148, 0.080), vec3(0.184, 0.236, 0.112), pc.g), scrub * 0.88);
-	prov_col = mix(prov_col, sat_col * 1.55, 0.30);
-	float couloir = smoothstep(0.58, 0.88, pm.r) * hollow;
-	float snowp = smoothstep(600.0, 900.0, v_local_h) * couloir * smoothstep(0.50, 0.80, pm.b);
-	prov_col = mix(prov_col, vec3(0.90, 0.93, 0.97), clamp(snowp, 0.0, 1.0) * 0.93);
+	// СНИМОК — ХОЗЯИН ЦВЕТА СОПОК. БЕЗ ОСВЕТЛЕНИЯ, БЕЗ БЕЛОГО СНЕГА В КУЛУАРАХ.
+	prov_col = mix(prov_col, sat_col, 0.85);
 	float sunf = clamp(dot(v_normal_w, normalize(vec3(0.55, 0.42, 0.72))), 0.0, 1.0);
-	prov_col *= 0.76 + 0.50 * sunf;
-	prov_col = mix(prov_col, prov_col * vec3(0.76, 0.83, 0.97), (1.0 - sunf) * 0.38);
+	prov_col *= 0.82 + 0.26 * sunf;
+	prov_col = mix(prov_col, prov_col * vec3(0.80, 0.86, 0.98), (1.0 - sunf) * 0.30);
 	far_col = mix(far_col, prov_col, mtn * 0.95);
 }
 far_col = mix(far_col, vec3(0.50, 0.55, 0.58), smoothstep(1600.0, 17000.0, cam_dist) * 0.30);
@@ -1474,184 +1488,3 @@ if (is_winter) {
 	add_child(mi)
 
 	var cps: int = maxi(1, terrain_chunks_per_side)
-	while res % cps != 0 and cps > 1:
-		cps -= 1
-	var qpc: int = int(float(res) / float(cps))
-	var vpc: int = qpc + 1
-	for cz in range(cps):
-		for cx in range(cps):
-			var gx0: int = cx * qpc
-			var gz0: int = cz * qpc
-			var verts := PackedVector3Array()
-			var nrs := PackedVector3Array()
-			var uvs := PackedVector2Array()
-			var indices := PackedInt32Array()
-			verts.resize(vpc * vpc)
-			nrs.resize(vpc * vpc)
-			uvs.resize(vpc * vpc)
-			for lz in range(vpc):
-				for lx in range(vpc):
-					var gxi: int = gx0 + lx
-					var gzi: int = gz0 + lz
-					var src: int = gzi * grid_w + gxi
-					var dst: int = lz * vpc + lx
-					verts[dst] = Vector3(float(lx) * step, raw_h[src], float(lz) * step)
-					nrs[dst] = normals[src]
-					uvs[dst] = Vector2(float(gxi) / float(res), float(gzi) / float(res))
-			for lz in range(qpc):
-				for lx in range(qpc):
-					var i0: int = lz * vpc + lx
-					var i1: int = i0 + 1
-					var i2: int = i0 + vpc
-					var i3: int = i2 + 1
-					indices.append(i0); indices.append(i1); indices.append(i2)
-					indices.append(i1); indices.append(i3); indices.append(i2)
-			var arrays := []
-			arrays.resize(Mesh.ARRAY_MAX)
-			arrays[Mesh.ARRAY_VERTEX] = verts
-			arrays[Mesh.ARRAY_NORMAL] = nrs
-			arrays[Mesh.ARRAY_TEX_UV] = uvs
-			arrays[Mesh.ARRAY_INDEX] = indices
-			var am := ArrayMesh.new()
-			am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-			var cmi := MeshInstance3D.new()
-			cmi.name = "Chunk_%d_%d" % [cx, cz]
-			cmi.mesh = am
-			cmi.material_override = mat
-			cmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-			cmi.position = Vector3(-half + float(gx0) * step, 0.0, -half + float(gz0) * step)
-			mi.add_child(cmi)
-
-	var sb := StaticBody3D.new()
-	var cs := CollisionShape3D.new()
-	var hshape := HeightMapShape3D.new()
-	hshape.map_width = grid_w
-	hshape.map_depth = grid_w
-	hshape.map_data = raw_h
-	cs.shape = hshape
-	cs.scale = Vector3(step, 1.0, step)
-	cs.position = Vector3.ZERO
-	sb.add_child(cs)
-	mi.add_child(sb)
-	if get_tree() and get_tree().edited_scene_root:
-		mi.owner = get_tree().edited_scene_root
-		sb.owner = get_tree().edited_scene_root
-		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | гребни и кулуары запечены ===" % (cps * cps))
-
-func _build_highres_snow_patch() -> void:
-	if snow_patch:
-		snow_patch.queue_free()
-	if baked_heights.is_empty() or baked_grid_w < 2:
-		return
-	var h_img := Image.create_from_data(baked_grid_w, baked_grid_w, false, Image.FORMAT_RF, baked_heights.to_byte_array())
-	var h_tex := ImageTexture.create_from_image(h_img)
-	var pm := PlaneMesh.new()
-	pm.size = Vector2(56.0, 56.0)
-	pm.subdivide_width = 80
-	pm.subdivide_depth = 80
-	var sh := Shader.new()
-	sh.code = """
-shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_back, diffuse_burley, specular_schlick_ggx;
-uniform sampler2D height_tex : filter_nearest, repeat_disable;
-uniform sampler2D trail_tex : filter_linear, repeat_disable;
-uniform sampler2D micro_tex : filter_linear_mipmap, repeat_enable;
-uniform vec2 trail_origin = vec2(0.0);
-uniform float trail_size = 128.0;
-uniform float micro_tile = 9.0;
-uniform vec3 terrain_offset;
-uniform float map_size = 61440.0;
-uniform float grid_res = 768.0;
-uniform vec3 player_pos = vec3(0.0);
-varying float v_d;
-varying float v_h;
-varying float v_edge_fade;
-varying vec2 v_wp_xz;
-float get_exact_triangle_y(vec2 world_xz) {
-vec2 local_xz = world_xz - terrain_offset.xz;
-vec2 uv = clamp((local_xz + vec2(map_size * 0.5)) / map_size, vec2(0.0), vec2(1.0));
-vec2 gp = uv * grid_res;
-vec2 cell = floor(gp);
-vec2 f = fract(gp);
-float dim = grid_res + 1.0;
-float h00 = texture(height_tex, (cell + vec2(0.5, 0.5)) / dim).r;
-float h10 = texture(height_tex, (cell + vec2(1.5, 0.5)) / dim).r;
-float h01 = texture(height_tex, (cell + vec2(0.5, 1.5)) / dim).r;
-float h11 = texture(height_tex, (cell + vec2(1.5, 1.5)) / dim).r;
-float h;
-if (f.x + f.y <= 1.0) {
-h = h00 + f.x * (h10 - h00) + f.y * (h01 - h00);
-} else {
-h = h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11);
-}
-return h + terrain_offset.y;
-}
-float get_snow_h(vec2 xz, out float ind, out float dr) {
-dr = texture(micro_tex, xz / micro_tile).r;
-float h = dr * 0.15 + texture(micro_tex, xz / (micro_tile * 0.31)).g * 0.025;
-vec2 tuv = (xz - trail_origin) / trail_size + vec2(0.5);
-ind = 0.0;
-if (tuv.x > 0.0 && tuv.x < 1.0 && tuv.y > 0.0 && tuv.y < 1.0) {
-ind = texture(trail_tex, tuv).r;
-}
-ind = max(ind, smoothstep(0.42, 0.10, distance(xz, player_pos.xz)));
-return max(0.005, h - ind * 0.13);
-}
-void vertex() {
-vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-v_edge_fade = 1.0 - smoothstep(0.55, 0.96, length(VERTEX.xz) / 28.0);
-v_wp_xz = wp.xz;
-float ind;
-float dr;
-float sh = get_snow_h(wp.xz, ind, dr);
-float base_y = get_exact_triangle_y(wp.xz);
-VERTEX.y = base_y + sh * v_edge_fade + 0.015;
-v_d = ind * v_edge_fade;
-v_h = dr;
-float e = 0.16;
-float d1; float d2;
-float hx = get_exact_triangle_y(wp.xz + vec2(e, 0.0)) + get_snow_h(wp.xz + vec2(e, 0.0), d1, d2) * v_edge_fade;
-float hz = get_exact_triangle_y(wp.xz + vec2(0.0, e)) + get_snow_h(wp.xz + vec2(0.0, e), d1, d2) * v_edge_fade;
-float h0 = base_y + sh * v_edge_fade;
-NORMAL = normalize(vec3(h0 - hx, e, h0 - hz));
-}
-void fragment() {
-if (v_edge_fade < 0.01) discard;
-vec4 mic = texture(micro_tex, v_wp_xz / (micro_tile * 0.22));
-float sparkle = smoothstep(0.88, 0.99, mic.a);
-vec3 col = mix(vec3(0.42, 0.54, 0.72), vec3(0.76, 0.83, 0.93), smoothstep(0.18, 0.48, v_h));
-col = mix(col, vec3(0.92, 0.95, 0.99), smoothstep(0.48, 0.75, v_h));
-col = mix(col, vec3(0.28, 0.38, 0.56), v_d * 0.88);
-col -= (1.0 - mic.r) * 0.04;
-col += vec3(0.16, 0.18, 0.22) * sparkle;
-ALBEDO = col;
-ALPHA = v_edge_fade;
-NORMAL_MAP = normalize(vec3(-dFdx(mic.r) * 1.4, -dFdy(mic.r) * 1.4, 1.0)) * 0.5 + 0.5;
-NORMAL_MAP_DEPTH = 0.35;
-ROUGHNESS = 0.84;
-SPECULAR = 0.18;
-}
-"""
-	snow_patch_mat = ShaderMaterial.new()
-	snow_patch_mat.shader = sh
-	snow_patch_mat.set_shader_parameter("height_tex", h_tex)
-	snow_patch_mat.set_shader_parameter("micro_tex", micro_tex)
-	snow_patch_mat.set_shader_parameter("micro_tile", MICRO_TILE_M)
-	snow_patch_mat.set_shader_parameter("terrain_offset", terrain_offset)
-	snow_patch_mat.set_shader_parameter("map_size", map_size_meters)
-	snow_patch_mat.set_shader_parameter("grid_res", float(baked_grid_w - 1))
-	trail_img = Image.create(TRAIL_PX, TRAIL_PX, false, Image.FORMAT_R8)
-	trail_img.fill(Color(0, 0, 0, 1))
-	trail_tex = ImageTexture.create_from_image(trail_img)
-	snow_patch_mat.set_shader_parameter("trail_tex", trail_tex)
-	snow_patch_mat.set_shader_parameter("trail_size", TRAIL_M)
-	snow_patch_mat.set_shader_parameter("trail_origin", trail_origin)
-	snow_patch = MeshInstance3D.new()
-	snow_patch.name = "SnowDetailPatch"
-	snow_patch.mesh = pm
-	snow_patch.material_override = snow_patch_mat
-	snow_patch.custom_aabb = AABB(Vector3(-200.0, -1000.0, -200.0), Vector3(400.0, 2000.0, 400.0))
-	snow_patch.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	snow_patch.visible = false
-	add_child(snow_patch)
