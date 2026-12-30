@@ -18,11 +18,17 @@ extends Node3D
 @export_range(1024, 8192, 512) var sat_display_res: int = 4096
 @export_range(200.0, 4000.0, 100.0) var rock_detail_far_m: float = 1500.0
 @export_range(0.0, 2.0, 0.05) var rock_detail_strength: float = 1.0
-# ПОРОГ УКЛОНА В ГРАДУСАХ. БЫЛО 33 — ПОЛОГИЕ СОПКИ НЕ ПОЛУЧАЛИ ФАКТУРЫ.
 @export_range(2.0, 40.0, 1.0) var rock_slope_start_deg: float = 8.0
 @export_range(10.0, 60.0, 1.0) var rock_slope_full_deg: float = 26.0
-# МИНИМАЛЬНАЯ СИЛА ФАКТУРЫ ДАЖЕ НА ПОЛОГОМ. НОЛЬ = ТОЛЬКО НА КРУТОМ.
 @export_range(0.0, 1.0, 0.05) var rock_detail_floor: float = 0.45
+
+# ===== РУСЛО, ГАЛЬКА, ДОРОГИ, СЕРЫЕ ПЯТАЧКИ. ГОРЫ НЕ ТРОГАЕМ =====
+@export_range(0.30, 0.85, 0.01) var bare_luma_min: float = 0.52
+@export_range(0.05, 0.45, 0.01) var bare_sat_max: float = 0.22
+@export_range(0.60, 0.95, 0.01) var bare_white_luma: float = 0.74
+@export_range(0.10, 0.95, 0.05) var bare_reject: float = 0.45
+@export_range(200.0, 3000.0, 100.0) var pebble_far_m: float = 1200.0
+@export_range(0.0, 1.5, 0.05) var pebble_strength: float = 1.0
 
 @export var far_forest_enabled: bool = true
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
@@ -98,6 +104,7 @@ var macro_tex: ImageTexture
 var micro_tex: ImageTexture
 var sun_ref: DirectionalLight3D
 var terrain_mat_ref: ShaderMaterial
+var bare_probe_done: int = 0
 
 var info_cache := PackedFloat32Array()
 var info_road := PackedByteArray()
@@ -177,7 +184,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: фактура на пологих сопках, порог 8 град ===")
+	print("=== МИР КАРАМКЕНА: русло и дороги без растительности, горы не тронуты ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -328,8 +335,47 @@ func invalidate_vegetation_cache() -> void:
 	info_built_seg = -1
 	far_ready = false
 
+# ===== ГОЛАЯ ПОВЕРХНОСТЬ ПО СНИМКУ: РУСЛО, ГАЛЬКА, ДОРОГА, СЕРЫЙ ПЯТАЧОК =====
+# СВЕТЛО И МАЛО ЦВЕТА. РАБОТАЕТ НА ВСЮ КАРТУ, НЕ ТОЛЬКО ±3072 М.
+func _bare_weight(r: float, g: float, b: float) -> float:
+	var mx: float = maxf(r, maxf(g, b))
+	var mn: float = minf(r, minf(g, b))
+	var luma: float = r * 0.299 + g * 0.587 + b * 0.114
+	var sat: float = (mx - mn) / maxf(mx, 0.001)
+	var ge: float = (g - r) / maxf(g, 0.001)
+	if ge > 0.14 and sat > 0.20:
+		return 0.0
+	var w1: float = smoothstep(bare_luma_min, bare_luma_min + 0.16, luma) * (1.0 - smoothstep(bare_sat_max, bare_sat_max + 0.14, sat))
+	var w2: float = smoothstep(bare_white_luma, bare_white_luma + 0.10, luma)
+	return clampf(maxf(w1, w2), 0.0, 1.0)
+
+func _bare_at(lx: float, lz: float) -> float:
+	if sat_w < 2 or sat_h < 2 or sat_bytes.is_empty():
+		return 0.0
+	var half: float = map_size_meters * 0.5
+	var fx: float = clampf((lx + half) / map_size_meters, 0.0, 1.0) * float(sat_w - 1)
+	var fy: float = clampf((lz + half) / map_size_meters, 0.0, 1.0) * float(sat_h - 1)
+	var x0: int = int(fx)
+	var y0: int = int(fy)
+	var x1: int = mini(x0 + 1, sat_w - 1)
+	var y1: int = mini(y0 + 1, sat_h - 1)
+	var tx: float = fx - float(x0)
+	var ty: float = fy - float(y0)
+	var i00: int = (y0 * sat_w + x0) * 4
+	var i10: int = (y0 * sat_w + x1) * 4
+	var i01: int = (y1 * sat_w + x0) * 4
+	var i11: int = (y1 * sat_w + x1) * 4
+	if i00 < 0 or i11 + 2 >= sat_bytes.size():
+		return 0.0
+	var r: float = lerpf(lerpf(float(sat_bytes[i00]), float(sat_bytes[i10]), tx), lerpf(float(sat_bytes[i01]), float(sat_bytes[i11]), tx), ty) / 255.0
+	var g: float = lerpf(lerpf(float(sat_bytes[i00 + 1]), float(sat_bytes[i10 + 1]), tx), lerpf(float(sat_bytes[i01 + 1]), float(sat_bytes[i11 + 1]), tx), ty) / 255.0
+	var b: float = lerpf(lerpf(float(sat_bytes[i00 + 2]), float(sat_bytes[i10 + 2]), tx), lerpf(float(sat_bytes[i01 + 2]), float(sat_bytes[i11 + 2]), tx), ty) / 255.0
+	return _bare_weight(r, g, b)
+
+func is_bare_ground(world_x: float, world_z: float) -> bool:
+	return _bare_at(world_x - terrain_offset.x, world_z - terrain_offset.z) >= bare_reject
+
 # ================= ЗАМЕР УКЛОНОВ =================
-# ЧТОБЫ НЕ УГАДЫВАТЬ ПОРОГИ: ПЕЧАТАЕМ РЕАЛЬНЫЕ ГРАДУСЫ И ВЫСОТЫ.
 func _measure_terrain_stats(heights: PackedFloat32Array, gw: int, step_m: float) -> void:
 	var sum: float = 0.0
 	var cnt: int = 0
@@ -698,6 +744,7 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 	var rej_photo := 0
 	var rej_road := 0
 	var rej_water := 0
+	var rej_bare := 0
 	for _i in range(attempts):
 		if acc >= cap:
 			break
@@ -713,6 +760,10 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 		var lx := wx - ox
 		var lz := wz - oz
 		if maxf(absf(lx), absf(lz)) > safe:
+			continue
+		# РУСЛО, ГАЛЬКА, ДОРОГА, СЕРЫЙ ПЯТАЧОК — ДЕРЕВЕВ НЕТ
+		if _bare_at(lx, lz) >= bare_reject:
+			rej_bare += 1
 			continue
 		var veg := _veg_at(lx, lz)
 		if veg < far_veg_min:
@@ -759,7 +810,7 @@ func _far_sample(center: Vector2, radius: float, attempts: int, trees: bool) -> 
 		placed[band] += 1
 	far_mutex.lock()
 	far_done.append({"trees": trees, "buf": buf, "count": acc,
-		"photo": rej_photo, "road": rej_road, "water": rej_water})
+		"photo": rej_photo, "road": rej_road, "water": rej_water, "bare": rej_bare})
 	far_mutex.unlock()
 
 func _far_flush() -> void:
@@ -788,8 +839,8 @@ func _far_flush() -> void:
 		_far_no_cull(m)
 		m.visible = true
 		print("=== ДАЛЬНИЙ ЛЕС: %s %d шт ===" % ["лиственница" if trees else "стланик", cnt])
-		print("=== ОТСЕВ: снимок %d | дорога %d | вода %d ===" % [
-			int(j.get("photo", 0)), int(j.get("road", 0)), int(j.get("water", 0))])
+		print("=== ОТСЕВ: снимок %d | дорога %d | вода %d | русло и галька %d ===" % [
+			int(j.get("photo", 0)), int(j.get("road", 0)), int(j.get("water", 0)), int(j.get("bare", 0))])
 	far_ready = true
 	far_building = false
 
@@ -1032,10 +1083,21 @@ func _process(delta: float) -> void:
 		t_mat.set_shader_parameter("det_floor", rock_detail_floor)
 		t_mat.set_shader_parameter("slope_lo", 1.0 - cos(deg_to_rad(rock_slope_start_deg)))
 		t_mat.set_shader_parameter("slope_hi", 1.0 - cos(deg_to_rad(rock_slope_full_deg)))
+		t_mat.set_shader_parameter("bare_luma", bare_luma_min)
+		t_mat.set_shader_parameter("bare_sat", bare_sat_max)
+		t_mat.set_shader_parameter("bare_white", bare_white_luma)
+		t_mat.set_shader_parameter("pebble_far", pebble_far_m)
+		t_mat.set_shader_parameter("pebble_power", pebble_strength)
 		if sun_ref and is_instance_valid(sun_ref):
 			t_mat.set_shader_parameter("sun_dir", -sun_ref.global_transform.basis.z.normalized())
 			t_mat.set_shader_parameter("sun_power", clampf(sun_ref.light_energy, 0.0, 1.25))
 			t_mat.set_shader_parameter("sun_tint", sun_ref.light_color)
+		if tracked_player and bare_probe_done < 3:
+			bare_probe_done += 1
+			var pp: Vector3 = tracked_player.global_position
+			var bw: float = _bare_at(pp.x - terrain_offset.x, pp.z - terrain_offset.z)
+			print("=== ПОД ИГРОКОМ: голая поверхность %.2f (порог %.2f) | %s ===" % [
+				bw, bare_reject, "ГАЛЬКА, РАСТИТЕЛЬНОСТИ НЕТ" if bw >= bare_reject else "ЗЕМЛЯ, РАСТЕНИЯ МОГУТ РАСТИ"])
 		if winter_on and snow_patch_mat and trail_img:
 			var tr_param = t_mat.get_shader_parameter("trail")
 			if tr_param != null and tracked_player:
@@ -1112,6 +1174,10 @@ func get_terrain_sample_info(world_x: float, world_z: float) -> Dictionary:
 	var half: float = map_size_meters * 0.5
 	if maxf(absf(lx), absf(lz)) > half * 0.93:
 		return {"y": -999.0, "slope": 1.0, "valley": 0.0, "rock": 1.0, "normal": Vector3.UP, "is_road": false}
+	# РУСЛО, ГАЛЬКА, ДОРОГА, СЕРЫЙ ПЯТАЧОК — ОТКАЗ НА ВСЮ КАРТУ.
+	# РАСТИТЕЛЬНОСТЬ УВАЖАЕТ ЭТОТ ОТКАЗ КАК ДЛЯ ДОРОГ.
+	if _bare_at(lx, lz) >= bare_reject:
+		return {"y": -999.0, "slope": 1.0, "valley": 0.0, "rock": 1.0, "normal": Vector3.UP, "is_road": true}
 	var h0: float = _sample_surface_y(lx, lz) + terrain_offset.y
 	if info_ready and absf(world_x) < INFO_HALF and absf(world_z) < INFO_HALF:
 		var cache: PackedFloat32Array = info_cache
@@ -1401,6 +1467,11 @@ uniform float det_power = 1.0;
 uniform float det_floor = 0.45;
 uniform float slope_lo = 0.0097;
 uniform float slope_hi = 0.1012;
+uniform float bare_luma = 0.52;
+uniform float bare_sat = 0.22;
+uniform float bare_white = 0.74;
+uniform float pebble_far = 1200.0;
+uniform float pebble_power = 1.0;
 uniform vec3 sun_dir = vec3(0.55, 0.42, 0.72);
 uniform float sun_power = 1.0;
 uniform vec3 sun_tint : source_color = vec3(1.0, 1.0, 1.0);
@@ -1422,7 +1493,6 @@ float geo_fade = 1.0 - smoothstep(60.0, 280.0, cam_dist);
 float det_w = (1.0 - smoothstep(det_far * 0.22, det_far, cam_dist)) * det_power;
 float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
 float edge_warp = (mac.r - 0.5) * 0.10 + (mic.g - 0.5) * 0.03;
-// ПОРОГ УКЛОНА ТЕПЕРЬ 8 ГРАД, А НЕ 33. ПОЛОГИЕ СОПКИ ПОЛУЧАТ ФАКТУРУ.
 float steep = smoothstep(slope_lo, slope_hi, slope + edge_warp * 0.3);
 float high_peak = smoothstep(160.0, 620.0, v_local_h + edge_warp * 200.0);
 float rock_mask = clamp(max(steep, high_peak * 0.75), 0.0, 1.0);
@@ -1478,9 +1548,7 @@ float amb = 0.34 + 0.30 * clamp(pw, 0.0, 1.0);
 vec3 lit_near = near_col * (sun_tint * pw * lam0 * 0.75 + vec3(amb));
 vec3 col = photo * day * mix(vec3(1.0), sun_tint, 0.35);
 
-// ==== ФАКТУРА ПОРОДЫ. ЦВЕТ СНИМКА СОХРАНЯЕТСЯ, ТЕКСТУРА ДОМНОЖАЕТСЯ ====
 if (has_geo_tex && det_w > 0.01) {
-	// МИНИМАЛЬНАЯ СИЛА ДАЖЕ НА ПОЛОГОМ — РАНЬШЕ ТУТ БЫЛ НОЛЬ
 	float amt = clamp(det_w * max(rock_mask, det_floor), 0.0, 1.0);
 	float warm_bias = clamp((photo.r - photo.b) * 3.0 + 0.40, 0.0, 1.0);
 	vec2 ruv = mix(v_world.xz / 16.0,
@@ -1491,18 +1559,15 @@ if (has_geo_tex && det_w > 0.01) {
 	float rl = dot(rt, vec3(0.299, 0.587, 0.114));
 	float grain = clamp(rl / 0.34, 0.42, 1.85);
 	col *= mix(1.0, grain, amt * 0.95);
-	// КРУПНЫЙ МАСШТАБ ~55 М: ЧИТАЕТСЯ С 400-800 М, ГДЕ МЕЛКОЕ ЗЕРНО НЕ ВИДНО
 	vec2 buv = ruv * 0.29;
 	vec3 big = mix(texture(tex_slate, buv).rgb, texture(tex_ochre, buv).rgb, warm_bias);
 	float bl = dot(big, vec3(0.299, 0.587, 0.114));
 	float bgrain = clamp(bl / 0.34, 0.55, 1.60);
 	col *= mix(1.0, bgrain, amt * 0.80);
-	// ОСЫПЬ: ПОЛОСЫ ВНИЗ ПО СКЛОНУ
 	vec2 suv = vec2(v_world.x * 0.5 + v_world.z * 0.5, v_local_h * 0.20) / 9.0;
 	float scree = texture(tex_shards, suv).g;
 	float scree_w = smoothstep(slope_lo, slope_hi, slope) * (1.0 - smoothstep(0.42, 0.70, slope));
 	col *= mix(1.0, 0.74 + 0.54 * scree, amt * scree_w * 0.90);
-	// ОБЪЁМ: СВЕТОТЕНЬ ПО НОРМАЛИ С МЕЛКИМ РЕЛЬЕФОМ
 	float e = 0.40;
 	float h0 = mic.r;
 	float hxx = texture(micro_tex, (v_world.xz + vec2(e, 0.0)) / micro_tile).r;
@@ -1513,7 +1578,31 @@ if (has_geo_tex && det_w > 0.01) {
 	float form = 0.58 + 0.58 * lam;
 	col *= mix(1.0, form, amt * 0.90);
 }
-ALBEDO = mix(col, lit_near, geo_fade);
+vec3 out_col = mix(col, lit_near, geo_fade);
+// ===== ГАЛЬКА ТОЛЬКО НА РУСЛЕ/ДОРОГЕ (СВЕТЛО+МАЛО ЦВЕТА, ПОЛОГО). ГОРЫ НЕ ТРОНУТЫ =====
+if (has_geo_tex) {
+	float bmx = max(photo.r, max(photo.g, photo.b));
+	float bmn = min(photo.r, min(photo.g, photo.b));
+	float bsat = (bmx - bmn) / max(bmx, 0.001);
+	float blum = dot(photo, vec3(0.299, 0.587, 0.114));
+	float bge = (photo.g - photo.r) / max(photo.g, 0.001);
+	float bare = 0.0;
+	if (!(bge > 0.14 && bsat > 0.20)) {
+		float w1 = smoothstep(bare_luma, bare_luma + 0.16, blum) * (1.0 - smoothstep(bare_sat, bare_sat + 0.14, bsat));
+		float w2 = smoothstep(bare_white, bare_white + 0.10, blum);
+		bare = clamp(max(w1, w2), 0.0, 1.0);
+	}
+	bare *= 1.0 - smoothstep(0.30, 0.55, slope);
+	if (bare > 0.02) {
+		float pbw = bare * pebble_power * (1.0 - smoothstep(pebble_far * 0.25, pebble_far, cam_dist));
+		vec2 puv = (v_world.xz + (mac.ba - 0.5) * 10.0) * 0.85;
+		vec3 peb = mix(texture(tex_gravel, puv).rgb, texture(tex_shards, puv * 0.55).rgb, 0.42) * 1.12;
+		peb *= 0.82 + 0.36 * texture(macro_tex, v_world.xz / 46.0).g;
+		peb *= 0.90 + 0.22 * mic.r;
+		out_col = mix(out_col, peb * day, clamp(pbw, 0.0, 1.0));
+	}
+}
+ALBEDO = out_col;
 }
 """
 	var mat := ShaderMaterial.new()
@@ -1529,6 +1618,11 @@ ALBEDO = mix(col, lit_near, geo_fade);
 	mat.set_shader_parameter("det_floor", rock_detail_floor)
 	mat.set_shader_parameter("slope_lo", 1.0 - cos(deg_to_rad(rock_slope_start_deg)))
 	mat.set_shader_parameter("slope_hi", 1.0 - cos(deg_to_rad(rock_slope_full_deg)))
+	mat.set_shader_parameter("bare_luma", bare_luma_min)
+	mat.set_shader_parameter("bare_sat", bare_sat_max)
+	mat.set_shader_parameter("bare_white", bare_white_luma)
+	mat.set_shader_parameter("pebble_far", pebble_far_m)
+	mat.set_shader_parameter("pebble_power", pebble_strength)
 	var geo_pairs := [
 		["tex_duff", DUFF_TEX_PATH], ["tex_gravel", GRAVEL_TEX_PATH],
 		["tex_ochre", OCHRE_TEX_PATH], ["tex_rust", RUST_TEX_PATH],
