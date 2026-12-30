@@ -166,7 +166,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: цвет сопок со снимка, лес по снимку ===")
+	print("=== МИР КАРАМКЕНА: горы — САМО ФОТО со спутника, лес по снимку ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -1349,8 +1349,6 @@ vec3 sat_raw = texture(sat_tex, UV).rgb;
 float blue_cast = max(0.0, sat_raw.b - max(sat_raw.r, sat_raw.g));
 sat_raw.b -= blue_cast * 0.72;
 sat_raw.r += blue_cast * 0.12;
-float sat_luma = dot(sat_raw, vec3(0.299, 0.587, 0.114));
-vec3 sat_col = mix(vec3(sat_luma), sat_raw, 1.24) * 0.94;
 vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
 vec4 mic = texture(micro_tex, v_world.xz / micro_tile);
 float cam_dist = length(v_world - CAMERA_POSITION_WORLD);
@@ -1361,38 +1359,14 @@ float edge_warp = (mac.r - 0.5) * 0.18 + (mic.g - 0.5) * 0.05;
 float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
 float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
 float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
-vec3 far_col = sat_col * (0.82 + 0.32 * mac.r) * (0.88 + 0.24 * mac.g);
+// СОПКИ И ГОРЫ — САМО ФОТО СО СПУТНИКА. БЕЗ ПАЛИТРЫ, БЕЗ ОСВЕТЛЕНИЯ, БЕЗ СНЕГА.
+vec3 far_col = sat_raw;
 float mtn = smoothstep(135.0, 320.0, v_local_h);
 float mtn_crag = 0.0;
 if (mtn > 0.01) {
-	vec4 pv = texture(macro_tex, v_world.xz / 2150.0);
 	vec4 pf = texture(macro_tex, v_world.xz / 132.0);
 	vec4 pc = texture(micro_tex, v_world.xz / 31.0);
-	float w_rust  = smoothstep(0.34, 0.66, pv.r);
-	float w_slate = smoothstep(0.36, 0.68, pv.g);
-	float w_gold  = smoothstep(0.32, 0.64, pv.b);
-	float w_green = smoothstep(0.40, 0.72, pv.a);
-	float wsum = max(0.001, w_rust + w_slate + w_gold + w_green);
-	vec3 c_rust  = vec3(0.408, 0.242, 0.152);
-	vec3 c_slate = vec3(0.252, 0.262, 0.282);
-	vec3 c_gold  = vec3(0.515, 0.422, 0.238);
-	vec3 c_green = vec3(0.192, 0.248, 0.144);
-	vec3 prov_col = (c_rust * w_rust + c_slate * w_slate + c_gold * w_gold + c_green * w_green) / wsum;
 	mtn_crag = pc.g * 0.55 + pf.g * 0.45;
-	prov_col *= 0.70 + 0.62 * mtn_crag;
-	float crest = smoothstep(0.40, 0.72, slope);
-	prov_col = mix(prov_col, prov_col * 1.10 + vec3(0.018), crest * 0.30);
-	float talus = smoothstep(0.15, 0.38, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
-	prov_col = mix(prov_col, vec3(0.400, 0.375, 0.335) * (0.80 + 0.42 * pc.b), talus * 0.72);
-	float hollow = 1.0 - smoothstep(0.19, 0.45, slope);
-	float scrub = hollow * (1.0 - smoothstep(320.0, 470.0, v_local_h)) * smoothstep(0.38, 0.74, pc.g);
-	prov_col = mix(prov_col, mix(vec3(0.094, 0.148, 0.080), vec3(0.184, 0.236, 0.112), pc.g), scrub * 0.88);
-	// СНИМОК — ХОЗЯИН ЦВЕТА СОПОК. БЕЗ ОСВЕТЛЕНИЯ, БЕЗ БЕЛОГО СНЕГА В КУЛУАРАХ.
-	prov_col = mix(prov_col, sat_col, 0.85);
-	float sunf = clamp(dot(v_normal_w, normalize(vec3(0.55, 0.42, 0.72))), 0.0, 1.0);
-	prov_col *= 0.82 + 0.26 * sunf;
-	prov_col = mix(prov_col, prov_col * vec3(0.80, 0.86, 0.98), (1.0 - sunf) * 0.30);
-	far_col = mix(far_col, prov_col, mtn * 0.95);
 }
 far_col = mix(far_col, vec3(0.50, 0.55, 0.58), smoothstep(1600.0, 17000.0, cam_dist) * 0.30);
 vec3 ground_col = far_col;
@@ -1551,7 +1525,7 @@ if (is_winter) {
 		mi.owner = get_tree().edited_scene_root
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | гребни и кулуары запечены ===" % (cps * cps))
+	print("=== РЕЛЬЕФ: кусков %d | горы — САМО ФОТО со спутника ===" % (cps * cps))
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
