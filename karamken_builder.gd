@@ -9,12 +9,15 @@ extends Node3D
 
 @export var force_settings: bool = true
 @export var map_size_meters: float = 14240.0
-@export var realistic_height_meters: float = 1400.0
+# ВЫСОТА = ШИРИНА * ЭТО ОТНОШЕНИЕ. ИНАЧЕ СОПКИ ВЫТЯГИВАЮТСЯ В ПИКИ.
+# 0.024 — ПРОПОРЦИЯ РАБОЧЕЙ ВЕРСИИ (1480 / 61440).
+@export_range(0.005, 0.120, 0.001) var relief_ratio: float = 0.024
+@export var realistic_height_meters: float = 343.0
 @export var mesh_resolution: int = 768
 @export_range(0, 6, 1) var slope_smoothing_passes: int = 1
 @export var terrain_chunks_per_side: int = 16
-@export var ridge_relief_m: float = 30.0
-@export var couloir_depth_m: float = 20.0
+@export var ridge_relief_m: float = 7.0
+@export var couloir_depth_m: float = 5.0
 
 @export var far_forest_enabled: bool = true
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
@@ -105,6 +108,8 @@ var veg_w: int = 0
 var veg_h: int = 0
 var road_mask := PackedByteArray()
 var road_ready: bool = false
+var slope_mean_deg: float = 0.0
+var slope_max_deg: float = 0.0
 
 var trail_img: Image
 var trail_tex: ImageTexture
@@ -136,18 +141,19 @@ var imp_info_a: Dictionary = {}
 var imp_info_b: Dictionary = {}
 var imp_aspect_avg: float = IMP_ASPECT_TREE
 
-# ЗНАЧЕНИЯ ИЗ КОДА, ПЕРЕКРЫВАЮТ СЦЕНУ. ИНСПЕКТОР ТРОГАТЬ НЕ НУЖНО.
-# ВЫСОТЫ ЧИТАЕТ GODOT — СВОЙ ПАРСЕР PNG УДАЛЁН, ОН ЛОМАЛ РЕЛЬЕФ.
+# ВЫСОТА ЖЁСТКО ПРИВЯЗАНА К ШИРИНЕ. ШУМ ТОЖЕ В ДОЛЯХ ВЫСОТЫ.
+# ЭТО НЕ ДАЁТ ВЫТЯНУТЬ СОПКИ В ПИКИ ПРИ СМЕНЕ МАСШТАБА.
 func _apply_forced_settings() -> void:
 	if not force_settings:
 		return
 	map_size_meters = 14240.0
-	realistic_height_meters = 1400.0
+	relief_ratio = 0.024
+	realistic_height_meters = map_size_meters * relief_ratio
 	mesh_resolution = 768
 	slope_smoothing_passes = 1
 	terrain_chunks_per_side = 16
-	ridge_relief_m = 30.0
-	couloir_depth_m = 20.0
+	ridge_relief_m = realistic_height_meters * 0.020
+	couloir_depth_m = realistic_height_meters * 0.014
 	far_wall_multiplier = 0.6
 	far_base_density = 0.08
 	far_veg_min = 0.18
@@ -195,7 +201,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: масштаб поправлен, лес разрежен ===")
+	print("=== МИР КАРАМКЕНА: высота привязана к ширине, пики убраны ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -344,6 +350,27 @@ func _bake_info_cache(seg_snapshot: int) -> void:
 func invalidate_vegetation_cache() -> void:
 	info_built_seg = -1
 	far_ready = false
+
+# ================= ЗАМЕР УКЛОНОВ =================
+# ЧТОБЫ НЕ СПОРИТЬ ГЛАЗАМИ: ПЕЧАТАЕМ РЕАЛЬНЫЕ ГРАДУСЫ.
+# ОКРУГЛЫЕ СОПКИ: СРЕДНИЙ 10-20, МАКСИМУМ 35-50.
+# ПИКИ: СРЕДНИЙ ВЫШЕ 30, МАКСИМУМ ВЫШЕ 60.
+func _measure_slopes(heights: PackedFloat32Array, gw: int, step_m: float) -> void:
+	var sum: float = 0.0
+	var cnt: int = 0
+	var mx: float = 0.0
+	var stride: int = 3
+	for z in range(1, gw - 1, stride):
+		for x in range(1, gw - 1, stride):
+			var i: int = z * gw + x
+			var dx: float = (heights[i + 1] - heights[i - 1]) / (2.0 * step_m)
+			var dz: float = (heights[i + gw] - heights[i - gw]) / (2.0 * step_m)
+			var ang: float = rad_to_deg(atan(sqrt(dx * dx + dz * dz)))
+			sum += ang
+			cnt += 1
+			mx = maxf(mx, ang)
+	slope_mean_deg = sum / float(maxi(1, cnt))
+	slope_max_deg = mx
 
 # ================= ДАЛЬНИЙ ЛЕС =================
 
@@ -728,7 +755,7 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	var vw: int = veg_w
 	var vh: int = veg_h
 	var cache_ok: bool = cache.size() == INFO_FLOATS and road.size() == INFO_TOTAL
-	var max_alt: float = realistic_height_meters * (0.62 if want_trees else 0.80)
+	var max_alt: float = realistic_height_meters * (0.72 if want_trees else 0.88)
 	var max_slope: float = 0.40 if want_trees else 0.52
 	var floor_d: float = far_base_density
 	var veg_min: float = far_veg_min
@@ -1342,8 +1369,8 @@ func _build_seamless_karamken() -> void:
 			raw_h[z * grid_w + x] = h_img.get_pixel(x, z).r * realistic_height_meters
 	var step: float = map_size_meters / float(res)
 	var half: float = map_size_meters * 0.5
-	print("=== МАСШТАБ: мир %.0f м | %.1f м на вершину | высота x%.0f ===" % [
-		map_size_meters, step, realistic_height_meters])
+	print("=== МАСШТАБ: мир %.0f м | %.1f м на вершину | высота %.0f м | отношение 1:%.0f ===" % [
+		map_size_meters, step, realistic_height_meters, 1.0 / maxf(0.0001, relief_ratio)])
 	var passes: int = clampi(slope_smoothing_passes, 0, 3)
 	for _pass in range(passes):
 		var smooth_h := raw_h.duplicate()
@@ -1400,6 +1427,8 @@ func _build_seamless_karamken() -> void:
 			hv -= smoothstep(0.94, 1.0, edge_dist) * realistic_height_meters * 0.48
 			raw_h[idx2] = hv
 	baked_heights = raw_h.duplicate()
+	_measure_slopes(baked_heights, grid_w, step)
+	print("=== УКЛОНЫ: средний %.1f град | максимум %.1f град ===" % [slope_mean_deg, slope_max_deg])
 
 	var sat_path: String = FAST_SAT_PATH if ResourceLoader.exists(FAST_SAT_PATH) else FALLBACK_SAT_PATH
 	var sat_tex: Texture2D = load(sat_path)
@@ -1459,7 +1488,7 @@ uniform float detail_begin = 0.50;
 uniform float detail_end = 6.0;
 uniform float bump_strength = 1.6;
 uniform float mottle_depth = 0.35;
-uniform float height_ref = 1400.0;
+uniform float height_ref = 343.0;
 uniform vec3 trail[250];
 varying vec3 v_world;
 varying vec3 v_normal_w;
@@ -1489,11 +1518,11 @@ float geo_fade = (1.0 - smoothstep(60.0, 280.0, cam_dist)) * geo_lod;
 float mid_detail = (1.0 - smoothstep(220.0, 2400.0, cam_dist)) * mid_lod;
 float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
 float edge_warp = (mac.r - 0.5) * 0.10 + (mic.g - 0.5) * 0.03;
-float high_peak = smoothstep(0.30, 0.62, hn + edge_warp * 0.10);
-float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
+float high_peak = smoothstep(0.55, 0.92, hn + edge_warp * 0.10);
+float steep = smoothstep(0.16, 0.42, slope + edge_warp * 0.5);
 float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
 vec3 far_col = sat_col * (1.0 + mot * mottle_depth);
-float mtn = smoothstep(0.09, 0.22, hn);
+float mtn = smoothstep(0.16, 0.38, hn);
 float mtn_crag = 0.0;
 if (mtn > 0.01) {
 	vec4 pv = texture(macro_tex, v_world.xz / 2150.0);
@@ -1511,12 +1540,12 @@ if (mtn > 0.01) {
 	vec3 prov_col = (c_rust * w_rust + c_slate * w_slate + c_gold * w_gold + c_green * w_green) / wsum;
 	mtn_crag = pc.g * 0.55 + pf.g * 0.45;
 	prov_col *= 0.78 + 0.34 * mtn_crag;
-	float crest = smoothstep(0.40, 0.72, slope);
+	float crest = smoothstep(0.30, 0.60, slope);
 	prov_col = mix(prov_col, prov_col * 1.10 + vec3(0.018), crest * 0.30);
-	float talus = smoothstep(0.15, 0.38, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
+	float talus = smoothstep(0.10, 0.30, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
 	prov_col = mix(prov_col, vec3(0.360, 0.338, 0.302) * (0.84 + 0.26 * pc.b), talus * 0.68);
-	float hollow = 1.0 - smoothstep(0.19, 0.45, slope);
-	float scrub = hollow * (1.0 - smoothstep(0.22, 0.33, hn)) * smoothstep(0.38, 0.74, pc.g);
+	float hollow = 1.0 - smoothstep(0.14, 0.36, slope);
+	float scrub = hollow * (1.0 - smoothstep(0.42, 0.62, hn)) * smoothstep(0.38, 0.74, pc.g);
 	prov_col = mix(prov_col, mix(vec3(0.094, 0.148, 0.080), vec3(0.184, 0.236, 0.112), pc.g), scrub * 0.88);
 	prov_col = mix(prov_col, sat_col * 1.05, 0.28);
 	float pl = dot(prov_col, vec3(0.299, 0.587, 0.114));
@@ -1544,7 +1573,7 @@ if (has_geo_tex && geo_fade > 0.01) {
 		forest = mix(forest, vec3(0.17, 0.25, 0.13) * (0.80 + 0.4 * tussock), mac.g * 0.60);
 		forest = mix(forest, vec3(0.44, 0.47, 0.38) * (0.84 + 0.32 * tussock), mic.a * 0.55);
 		vec3 stony = mix(gravel, shards_g, mac.b);
-		float grav_w = clamp(mic.b * 0.78 + smoothstep(0.12, 0.32, slope + edge_warp * 0.55) * 0.55, 0.0, 0.88);
+		float grav_w = clamp(mic.b * 0.78 + smoothstep(0.08, 0.26, slope + edge_warp * 0.55) * 0.55, 0.0, 0.88);
 		ground_col = mix(forest, stony * 1.02, grav_w) * (0.88 + 0.20 * tussock);
 	}
 	if (rock_mask > 0.03) {
@@ -1567,12 +1596,12 @@ if (is_winter) {
 	vec3 snow_col = mix(vec3(0.40, 0.52, 0.70), vec3(0.70, 0.79, 0.90), smoothstep(0.22, 0.54, h_snow));
 	snow_col = mix(snow_col, vec3(0.86, 0.90, 0.96), smoothstep(0.54, 0.82, h_snow));
 	float bush_mask = smoothstep(0.05, 0.16, sat_raw.g - max(sat_raw.r, sat_raw.b) * 0.96)
-		* smoothstep(0.02, 0.18, hn) * (1.0 - high_peak);
+		* smoothstep(0.04, 0.34, hn) * (1.0 - high_peak);
 	vec3 bush_snow = mix(snow_col, vec3(0.14, 0.21, 0.19), bush_mask * clamp(mic.g * 1.4, 0.0, 0.78));
-	float wind_scour = clamp(max(smoothstep(0.16, 0.40, slope), high_peak * 0.94), 0.0, 1.0);
+	float wind_scour = clamp(max(smoothstep(0.12, 0.32, slope), high_peak * 0.94), 0.0, 1.0);
 	float bare_w = clamp(wind_scour * (0.56 + 0.62 * mac.a), 0.0, 0.96);
 	vec3 winter_col = mix(bush_snow, rock_col * 0.76, bare_w);
-	float ridge_c = smoothstep(0.10, 0.45, slope);
+	float ridge_c = smoothstep(0.08, 0.36, slope);
 	ALBEDO = mix(winter_col, winter_col * vec3(0.76, 0.82, 0.92), ridge_c * 0.48);
 	ROUGHNESS = clamp(mix(0.86, 0.95, bare_w), 0.70, 0.98);
 	SPECULAR = 0.12 * mid_detail;
@@ -1693,7 +1722,7 @@ if (is_winter) {
 		mi.owner = get_tree().edited_scene_root
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | вершин %d | загрузчик GODOT ===" % [cps * cps, grid_w * grid_w])
+	print("=== РЕЛЬЕФ: кусков %d | вершин %d ===" % [cps * cps, grid_w * grid_w])
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
