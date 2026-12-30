@@ -16,9 +16,13 @@ extends Node3D
 @export var ridge_relief_m: float = 46.0
 @export var couloir_depth_m: float = 30.0
 @export_range(1024, 8192, 512) var sat_display_res: int = 4096
-# ДО КАКОЙ ДАЛЬНОСТИ НА СОПКАХ ВИДНА ФАКТУРА ПОРОДЫ. ДАЛЬШЕ — ЧИСТОЕ ФОТО.
 @export_range(200.0, 4000.0, 100.0) var rock_detail_far_m: float = 1500.0
 @export_range(0.0, 2.0, 0.05) var rock_detail_strength: float = 1.0
+# ПОРОГ УКЛОНА В ГРАДУСАХ. БЫЛО 33 — ПОЛОГИЕ СОПКИ НЕ ПОЛУЧАЛИ ФАКТУРЫ.
+@export_range(2.0, 40.0, 1.0) var rock_slope_start_deg: float = 8.0
+@export_range(10.0, 60.0, 1.0) var rock_slope_full_deg: float = 26.0
+# МИНИМАЛЬНАЯ СИЛА ФАКТУРЫ ДАЖЕ НА ПОЛОГОМ. НОЛЬ = ТОЛЬКО НА КРУТОМ.
+@export_range(0.0, 1.0, 0.05) var rock_detail_floor: float = 0.45
 
 @export var far_forest_enabled: bool = true
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
@@ -173,7 +177,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: фото на дальних, фактура породы на ближних сопках ===")
+	print("=== МИР КАРАМКЕНА: фактура на пологих сопках, порог 8 град ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -323,6 +327,34 @@ func _bake_info_cache(seg_snapshot: int) -> void:
 func invalidate_vegetation_cache() -> void:
 	info_built_seg = -1
 	far_ready = false
+
+# ================= ЗАМЕР УКЛОНОВ =================
+# ЧТОБЫ НЕ УГАДЫВАТЬ ПОРОГИ: ПЕЧАТАЕМ РЕАЛЬНЫЕ ГРАДУСЫ И ВЫСОТЫ.
+func _measure_terrain_stats(heights: PackedFloat32Array, gw: int, step_m: float) -> void:
+	var sum: float = 0.0
+	var cnt: int = 0
+	var mx: float = 0.0
+	var hmin: float = 1e9
+	var hmax: float = -1e9
+	var over8: int = 0
+	var stride: int = 3
+	for z in range(1, gw - 1, stride):
+		for x in range(1, gw - 1, stride):
+			var i: int = z * gw + x
+			var hv: float = heights[i]
+			hmin = minf(hmin, hv)
+			hmax = maxf(hmax, hv)
+			var dx: float = (heights[i + 1] - heights[i - 1]) / (2.0 * step_m)
+			var dz: float = (heights[i + gw] - heights[i - gw]) / (2.0 * step_m)
+			var ang: float = rad_to_deg(atan(sqrt(dx * dx + dz * dz)))
+			sum += ang
+			cnt += 1
+			mx = maxf(mx, ang)
+			if ang >= 8.0:
+				over8 += 1
+	print("=== УКЛОНЫ: средний %.1f град | макс %.1f град | круче 8 град: %.0f%% ===" % [
+		sum / float(maxi(1, cnt)), mx, 100.0 * float(over8) / float(maxi(1, cnt))])
+	print("=== ВЫСОТЫ РЕЛЬЕФА: от %.0f до %.0f м ===" % [hmin, hmax])
 
 # ================= ДАЛЬНИЙ ЛЕС: наша настройка =================
 
@@ -997,6 +1029,9 @@ func _process(delta: float) -> void:
 		winter_on = bool(w_param) if w_param != null else false
 		t_mat.set_shader_parameter("det_far", rock_detail_far_m)
 		t_mat.set_shader_parameter("det_power", rock_detail_strength)
+		t_mat.set_shader_parameter("det_floor", rock_detail_floor)
+		t_mat.set_shader_parameter("slope_lo", 1.0 - cos(deg_to_rad(rock_slope_start_deg)))
+		t_mat.set_shader_parameter("slope_hi", 1.0 - cos(deg_to_rad(rock_slope_full_deg)))
 		if sun_ref and is_instance_valid(sun_ref):
 			t_mat.set_shader_parameter("sun_dir", -sun_ref.global_transform.basis.z.normalized())
 			t_mat.set_shader_parameter("sun_power", clampf(sun_ref.light_energy, 0.0, 1.25))
@@ -1296,6 +1331,7 @@ func _build_seamless_karamken() -> void:
 			hv -= smoothstep(0.94, 1.0, edge_dist) * 950.0
 			raw_h[idx2] = hv
 	baked_heights = raw_h.duplicate()
+	_measure_terrain_stats(baked_heights, grid_w, step)
 
 	var sat_path: String = FAST_SAT_PATH if ResourceLoader.exists(FAST_SAT_PATH) else FALLBACK_SAT_PATH
 	var sat_tex: Texture2D = load(sat_path)
@@ -1362,6 +1398,9 @@ uniform float macro_tile = 112.0;
 uniform float micro_tile = 9.0;
 uniform float det_far = 1500.0;
 uniform float det_power = 1.0;
+uniform float det_floor = 0.45;
+uniform float slope_lo = 0.0097;
+uniform float slope_hi = 0.1012;
 uniform vec3 sun_dir = vec3(0.55, 0.42, 0.72);
 uniform float sun_power = 1.0;
 uniform vec3 sun_tint : source_color = vec3(1.0, 1.0, 1.0);
@@ -1380,13 +1419,13 @@ vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
 vec4 mic = texture(micro_tex, v_world.xz / micro_tile);
 float cam_dist = length(v_world - CAMERA_POSITION_WORLD);
 float geo_fade = 1.0 - smoothstep(60.0, 280.0, cam_dist);
-// ФАКТУРА ПОРОДЫ ТОЛЬКО НА БЛИЖНИХ И СРЕДНИХ СОПКАХ. ДАЛЬНИЕ — ЧИСТОЕ ФОТО.
 float det_w = (1.0 - smoothstep(det_far * 0.22, det_far, cam_dist)) * det_power;
 float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
-float edge_warp = (mac.r - 0.5) * 0.14 + (mic.g - 0.5) * 0.04;
-float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
-float steep = smoothstep(0.16, 0.46, slope + edge_warp * 0.4);
-float rock_mask = clamp(max(steep, high_peak * 0.80), 0.0, 1.0);
+float edge_warp = (mac.r - 0.5) * 0.10 + (mic.g - 0.5) * 0.03;
+// ПОРОГ УКЛОНА ТЕПЕРЬ 8 ГРАД, А НЕ 33. ПОЛОГИЕ СОПКИ ПОЛУЧАТ ФАКТУРУ.
+float steep = smoothstep(slope_lo, slope_hi, slope + edge_warp * 0.3);
+float high_peak = smoothstep(160.0, 620.0, v_local_h + edge_warp * 200.0);
+float rock_mask = clamp(max(steep, high_peak * 0.75), 0.0, 1.0);
 
 vec3 ground_col = photo;
 vec3 rock_col = photo;
@@ -1439,27 +1478,31 @@ float amb = 0.34 + 0.30 * clamp(pw, 0.0, 1.0);
 vec3 lit_near = near_col * (sun_tint * pw * lam0 * 0.75 + vec3(amb));
 vec3 col = photo * day * mix(vec3(1.0), sun_tint, 0.35);
 
-// ==== ФАКТУРА ПОРОДЫ НА БЛИЖНЕЙ СОПКЕ ====
-// ЦВЕТ СНИМКА НЕ ЗАМЕНЯЕТСЯ. ТЕКСТУРА КАМНЯ ДОМНОЖАЕТСЯ, ПОЭТОМУ СОПКА
-// ОСТАЁТСЯ СВОЕГО ОТТЕНКА, НО ПОЛУЧАЕТ ЗЕРНО, СЛОИСТОСТЬ И ОСЫПЬ.
-if (has_geo_tex && det_w > 0.01 && rock_mask > 0.02) {
-	float amt = clamp(det_w * rock_mask, 0.0, 1.0);
+// ==== ФАКТУРА ПОРОДЫ. ЦВЕТ СНИМКА СОХРАНЯЕТСЯ, ТЕКСТУРА ДОМНОЖАЕТСЯ ====
+if (has_geo_tex && det_w > 0.01) {
+	// МИНИМАЛЬНАЯ СИЛА ДАЖЕ НА ПОЛОГОМ — РАНЬШЕ ТУТ БЫЛ НОЛЬ
+	float amt = clamp(det_w * max(rock_mask, det_floor), 0.0, 1.0);
 	float warm_bias = clamp((photo.r - photo.b) * 3.0 + 0.40, 0.0, 1.0);
-	// НА ПОЛОГОМ — ПЛАСТ ГОРИЗОНТАЛЬНО, НА КРУТОМ — СТЕНА ПО ВЫСОТЕ
 	vec2 ruv = mix(v_world.xz / 16.0,
 		vec2(v_world.x * 0.7 + v_world.z * 0.7, v_local_h) / 16.0, steep);
 	vec3 cool = mix(texture(tex_slate, ruv).rgb, texture(tex_shards, ruv * 1.7).rgb, 0.45);
 	vec3 hot = mix(texture(tex_ochre, ruv).rgb, texture(tex_rust, ruv * 0.8).rgb, 0.5);
 	vec3 rt = mix(cool, hot, warm_bias);
 	float rl = dot(rt, vec3(0.299, 0.587, 0.114));
-	float grain = clamp(rl / 0.34, 0.52, 1.60);
-	col *= mix(1.0, grain, amt * 0.92);
-	// ОСЫПЬ: ПОЛОСЫ, ВЫТЯНУТЫЕ ВНИЗ ПО СКЛОНУ
+	float grain = clamp(rl / 0.34, 0.42, 1.85);
+	col *= mix(1.0, grain, amt * 0.95);
+	// КРУПНЫЙ МАСШТАБ ~55 М: ЧИТАЕТСЯ С 400-800 М, ГДЕ МЕЛКОЕ ЗЕРНО НЕ ВИДНО
+	vec2 buv = ruv * 0.29;
+	vec3 big = mix(texture(tex_slate, buv).rgb, texture(tex_ochre, buv).rgb, warm_bias);
+	float bl = dot(big, vec3(0.299, 0.587, 0.114));
+	float bgrain = clamp(bl / 0.34, 0.55, 1.60);
+	col *= mix(1.0, bgrain, amt * 0.80);
+	// ОСЫПЬ: ПОЛОСЫ ВНИЗ ПО СКЛОНУ
 	vec2 suv = vec2(v_world.x * 0.5 + v_world.z * 0.5, v_local_h * 0.20) / 9.0;
 	float scree = texture(tex_shards, suv).g;
-	float scree_w = smoothstep(0.16, 0.42, slope) * (1.0 - smoothstep(0.56, 0.82, slope));
-	col *= mix(1.0, 0.78 + 0.48 * scree, amt * scree_w * 0.85);
-	// ОБЪЁМ: СВЕТОТЕНЬ ПО НОРМАЛИ С МЕЛКИМ РЕЛЬЕФОМ КАМНЯ
+	float scree_w = smoothstep(slope_lo, slope_hi, slope) * (1.0 - smoothstep(0.42, 0.70, slope));
+	col *= mix(1.0, 0.74 + 0.54 * scree, amt * scree_w * 0.90);
+	// ОБЪЁМ: СВЕТОТЕНЬ ПО НОРМАЛИ С МЕЛКИМ РЕЛЬЕФОМ
 	float e = 0.40;
 	float h0 = mic.r;
 	float hxx = texture(micro_tex, (v_world.xz + vec2(e, 0.0)) / micro_tile).r;
@@ -1467,8 +1510,8 @@ if (has_geo_tex && det_w > 0.01 && rock_mask > 0.02) {
 	vec3 nn = normalize(normalize(v_normal_w)
 		+ vec3(-(hxx - h0) / e, 0.0, -(hzz - h0) / e) * 0.55 * amt);
 	float lam = clamp(dot(nn, normalize(sun_dir)), 0.0, 1.0);
-	float form = 0.60 + 0.55 * lam;
-	col *= mix(1.0, form, amt * 0.88);
+	float form = 0.58 + 0.58 * lam;
+	col *= mix(1.0, form, amt * 0.90);
 }
 ALBEDO = mix(col, lit_near, geo_fade);
 }
@@ -1483,6 +1526,9 @@ ALBEDO = mix(col, lit_near, geo_fade);
 	mat.set_shader_parameter("micro_tile", MICRO_TILE_M)
 	mat.set_shader_parameter("det_far", rock_detail_far_m)
 	mat.set_shader_parameter("det_power", rock_detail_strength)
+	mat.set_shader_parameter("det_floor", rock_detail_floor)
+	mat.set_shader_parameter("slope_lo", 1.0 - cos(deg_to_rad(rock_slope_start_deg)))
+	mat.set_shader_parameter("slope_hi", 1.0 - cos(deg_to_rad(rock_slope_full_deg)))
 	var geo_pairs := [
 		["tex_duff", DUFF_TEX_PATH], ["tex_gravel", GRAVEL_TEX_PATH],
 		["tex_ochre", OCHRE_TEX_PATH], ["tex_rust", RUST_TEX_PATH],
@@ -1497,6 +1543,7 @@ ALBEDO = mix(col, lit_near, geo_fade);
 				mat.set_shader_parameter(pair[0], gt)
 				loaded_geo += 1
 	mat.set_shader_parameter("has_geo_tex", loaded_geo == geo_pairs.size())
+	print("=== ТЕКСТУР КАМНЯ ЗАГРУЖЕНО: %d из %d ===" % [loaded_geo, geo_pairs.size()])
 	var empty_trail := PackedVector3Array()
 	for i in range(250):
 		empty_trail.append(Vector3(9999.0, 0.0, 9999.0))
@@ -1573,7 +1620,8 @@ ALBEDO = mix(col, lit_near, geo_fade);
 		mi.owner = get_tree().edited_scene_root
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | фактура породы до %.0f м ===" % [cps * cps, rock_detail_far_m])
+	print("=== РЕЛЬЕФ: кусков %d | фактура до %.0f м, порог %.0f град, минимум %.2f ===" % [
+		cps * cps, rock_detail_far_m, rock_slope_start_deg, rock_detail_floor])
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
