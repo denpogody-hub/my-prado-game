@@ -15,8 +15,10 @@ extends Node3D
 @export var terrain_chunks_per_side: int = 16
 @export var ridge_relief_m: float = 46.0
 @export var couloir_depth_m: float = 30.0
-# РОДНОЕ РАЗРЕШЕНИЕ СНИМКА, НЕ БОЛЬШЕ ЭТОГО. 2048 = 30 М/ПИКСЕЛЬ = МЫЛО.
 @export_range(1024, 8192, 512) var sat_display_res: int = 4096
+# ДО КАКОЙ ДАЛЬНОСТИ НА СОПКАХ ВИДНА ФАКТУРА ПОРОДЫ. ДАЛЬШЕ — ЧИСТОЕ ФОТО.
+@export_range(200.0, 4000.0, 100.0) var rock_detail_far_m: float = 1500.0
+@export_range(0.0, 2.0, 0.05) var rock_detail_strength: float = 1.0
 
 @export var far_forest_enabled: bool = true
 @export_range(0.5, 8.0, 0.1) var far_forest_km: float = 5.0
@@ -171,7 +173,7 @@ func _ready() -> void:
 			break
 	_build_far_forest_nodes()
 	_watch_and_bake()
-	print("=== МИР КАРАМКЕНА: снимок в родном разрешении, свет един для фото и земли ===")
+	print("=== МИР КАРАМКЕНА: фото на дальних, фактура породы на ближних сопках ===")
 
 func _exit_tree() -> void:
 	far_building = false
@@ -993,8 +995,8 @@ func _process(delta: float) -> void:
 		terrain_mat_ref = t_mat
 		var w_param = t_mat.get_shader_parameter("is_winter")
 		winter_on = bool(w_param) if w_param != null else false
-		# ОДИН И ТОТ ЖЕ СВЕТ ДЛЯ ФОТО И ДЛЯ ЗЕМЛИ. РАНЬШЕ ФОТО БЫЛО В ПОЛДНЕ,
-		# А ЗЕМЛЯ В РАССВЕТЕ — ОТСЮДА ЧЁРНЫЙ ПЕРЕДНИЙ ПЛАН И МУТНЫЙ ФОН.
+		t_mat.set_shader_parameter("det_far", rock_detail_far_m)
+		t_mat.set_shader_parameter("det_power", rock_detail_strength)
 		if sun_ref and is_instance_valid(sun_ref):
 			t_mat.set_shader_parameter("sun_dir", -sun_ref.global_transform.basis.z.normalized())
 			t_mat.set_shader_parameter("sun_power", clampf(sun_ref.light_energy, 0.0, 1.25))
@@ -1303,14 +1305,12 @@ func _build_seamless_karamken() -> void:
 			cached_sat_img.decompress()
 		var nat_w: int = cached_sat_img.get_width()
 		var nat_h: int = cached_sat_img.get_height()
-		# КОПИЯ 2048 ТОЛЬКО ДЛЯ ПОИСКА ЗЕЛЕНИ И ТОЧКИ СТАРТА — ЭКОНОМИМ ПАМЯТЬ
 		var small := cached_sat_img.duplicate()
 		small.resize(2048, 2048, Image.INTERPOLATE_LANCZOS)
 		small.convert(Image.FORMAT_RGBA8)
 		sat_bytes = small.get_data()
 		sat_w = small.get_width()
 		sat_h = small.get_height()
-		# НА ГОРЫ — РОДНОЕ РАЗРЕШЕНИЕ, НЕ РЕЖЕМ ДО 2048
 		var disp: int = mini(clampi(sat_display_res, 1024, 8192), maxi(nat_w, nat_h))
 		if disp != maxi(nat_w, nat_h):
 			cached_sat_img.resize(disp, disp, Image.INTERPOLATE_LANCZOS)
@@ -1345,7 +1345,6 @@ func _build_seamless_karamken() -> void:
 	var sh := Shader.new()
 	sh.code = """
 shader_type spatial;
-// UNSHADED: ФОТО УЖЕ СО СВОИМ СОЛНЦЕМ. ВТОРОЙ РАЗ НЕ ОСВЕЩАЕМ.
 render_mode unshaded, blend_mix, depth_draw_opaque, cull_back, fog_disabled;
 uniform sampler2D sat_tex : source_color, filter_linear_mipmap_anisotropic, repeat_disable;
 uniform sampler2D macro_tex : filter_linear_mipmap, repeat_enable;
@@ -1361,6 +1360,8 @@ uniform bool has_geo_tex = false;
 uniform bool is_winter = false;
 uniform float macro_tile = 112.0;
 uniform float micro_tile = 9.0;
+uniform float det_far = 1500.0;
+uniform float det_power = 1.0;
 uniform vec3 sun_dir = vec3(0.55, 0.42, 0.72);
 uniform float sun_power = 1.0;
 uniform vec3 sun_tint : source_color = vec3(1.0, 1.0, 1.0);
@@ -1379,11 +1380,13 @@ vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
 vec4 mic = texture(micro_tex, v_world.xz / micro_tile);
 float cam_dist = length(v_world - CAMERA_POSITION_WORLD);
 float geo_fade = 1.0 - smoothstep(60.0, 280.0, cam_dist);
+// ФАКТУРА ПОРОДЫ ТОЛЬКО НА БЛИЖНИХ И СРЕДНИХ СОПКАХ. ДАЛЬНИЕ — ЧИСТОЕ ФОТО.
+float det_w = (1.0 - smoothstep(det_far * 0.22, det_far, cam_dist)) * det_power;
 float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
-float edge_warp = (mac.r - 0.5) * 0.18 + (mic.g - 0.5) * 0.05;
+float edge_warp = (mac.r - 0.5) * 0.14 + (mic.g - 0.5) * 0.04;
 float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
-float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
-float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
+float steep = smoothstep(0.16, 0.46, slope + edge_warp * 0.4);
+float rock_mask = clamp(max(steep, high_peak * 0.80), 0.0, 1.0);
 
 vec3 ground_col = photo;
 vec3 rock_col = photo;
@@ -1429,13 +1432,45 @@ if (is_winter) {
 	near_col = mix(bush_snow, rock_col * 0.76, bare_w);
 }
 
-// ВРЕМЯ СУТОК ОДИНАКОВОЕ ДЛЯ ФОТО И ДЛЯ ЗЕМЛИ. НИКОГДА НЕ ЧЕРНЕЕТ В НОЛЬ.
 float pw = clamp(sun_power, 0.0, 1.25);
 float day = 0.38 + 0.62 * clamp(pw, 0.0, 1.0);
-float lam = clamp(dot(normalize(v_normal_w), normalize(sun_dir)), 0.0, 1.0);
+float lam0 = clamp(dot(normalize(v_normal_w), normalize(sun_dir)), 0.0, 1.0);
 float amb = 0.34 + 0.30 * clamp(pw, 0.0, 1.0);
-vec3 lit_near = near_col * (sun_tint * pw * lam * 0.75 + vec3(amb));
-ALBEDO = mix(photo * day * mix(vec3(1.0), sun_tint, 0.35), lit_near, geo_fade);
+vec3 lit_near = near_col * (sun_tint * pw * lam0 * 0.75 + vec3(amb));
+vec3 col = photo * day * mix(vec3(1.0), sun_tint, 0.35);
+
+// ==== ФАКТУРА ПОРОДЫ НА БЛИЖНЕЙ СОПКЕ ====
+// ЦВЕТ СНИМКА НЕ ЗАМЕНЯЕТСЯ. ТЕКСТУРА КАМНЯ ДОМНОЖАЕТСЯ, ПОЭТОМУ СОПКА
+// ОСТАЁТСЯ СВОЕГО ОТТЕНКА, НО ПОЛУЧАЕТ ЗЕРНО, СЛОИСТОСТЬ И ОСЫПЬ.
+if (has_geo_tex && det_w > 0.01 && rock_mask > 0.02) {
+	float amt = clamp(det_w * rock_mask, 0.0, 1.0);
+	float warm_bias = clamp((photo.r - photo.b) * 3.0 + 0.40, 0.0, 1.0);
+	// НА ПОЛОГОМ — ПЛАСТ ГОРИЗОНТАЛЬНО, НА КРУТОМ — СТЕНА ПО ВЫСОТЕ
+	vec2 ruv = mix(v_world.xz / 16.0,
+		vec2(v_world.x * 0.7 + v_world.z * 0.7, v_local_h) / 16.0, steep);
+	vec3 cool = mix(texture(tex_slate, ruv).rgb, texture(tex_shards, ruv * 1.7).rgb, 0.45);
+	vec3 hot = mix(texture(tex_ochre, ruv).rgb, texture(tex_rust, ruv * 0.8).rgb, 0.5);
+	vec3 rt = mix(cool, hot, warm_bias);
+	float rl = dot(rt, vec3(0.299, 0.587, 0.114));
+	float grain = clamp(rl / 0.34, 0.52, 1.60);
+	col *= mix(1.0, grain, amt * 0.92);
+	// ОСЫПЬ: ПОЛОСЫ, ВЫТЯНУТЫЕ ВНИЗ ПО СКЛОНУ
+	vec2 suv = vec2(v_world.x * 0.5 + v_world.z * 0.5, v_local_h * 0.20) / 9.0;
+	float scree = texture(tex_shards, suv).g;
+	float scree_w = smoothstep(0.16, 0.42, slope) * (1.0 - smoothstep(0.56, 0.82, slope));
+	col *= mix(1.0, 0.78 + 0.48 * scree, amt * scree_w * 0.85);
+	// ОБЪЁМ: СВЕТОТЕНЬ ПО НОРМАЛИ С МЕЛКИМ РЕЛЬЕФОМ КАМНЯ
+	float e = 0.40;
+	float h0 = mic.r;
+	float hxx = texture(micro_tex, (v_world.xz + vec2(e, 0.0)) / micro_tile).r;
+	float hzz = texture(micro_tex, (v_world.xz + vec2(0.0, e)) / micro_tile).r;
+	vec3 nn = normalize(normalize(v_normal_w)
+		+ vec3(-(hxx - h0) / e, 0.0, -(hzz - h0) / e) * 0.55 * amt);
+	float lam = clamp(dot(nn, normalize(sun_dir)), 0.0, 1.0);
+	float form = 0.60 + 0.55 * lam;
+	col *= mix(1.0, form, amt * 0.88);
+}
+ALBEDO = mix(col, lit_near, geo_fade);
 }
 """
 	var mat := ShaderMaterial.new()
@@ -1446,6 +1481,8 @@ ALBEDO = mix(photo * day * mix(vec3(1.0), sun_tint, 0.35), lit_near, geo_fade);
 	mat.set_shader_parameter("micro_tex", micro_tex)
 	mat.set_shader_parameter("macro_tile", MACRO_TILE_M)
 	mat.set_shader_parameter("micro_tile", MICRO_TILE_M)
+	mat.set_shader_parameter("det_far", rock_detail_far_m)
+	mat.set_shader_parameter("det_power", rock_detail_strength)
 	var geo_pairs := [
 		["tex_duff", DUFF_TEX_PATH], ["tex_gravel", GRAVEL_TEX_PATH],
 		["tex_ochre", OCHRE_TEX_PATH], ["tex_rust", RUST_TEX_PATH],
@@ -1536,7 +1573,7 @@ ALBEDO = mix(photo * day * mix(vec3(1.0), sun_tint, 0.35), lit_near, geo_fade);
 		mi.owner = get_tree().edited_scene_root
 		sb.owner = get_tree().edited_scene_root
 		cs.owner = get_tree().edited_scene_root
-	print("=== РЕЛЬЕФ: кусков %d | горы UNSHADED, свет един ===" % (cps * cps))
+	print("=== РЕЛЬЕФ: кусков %d | фактура породы до %.0f м ===" % [cps * cps, rock_detail_far_m])
 
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
