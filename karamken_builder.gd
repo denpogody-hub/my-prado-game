@@ -106,7 +106,6 @@ var far_bounds: float = 9000.0
 var far_tree_cap: int = 0
 var far_stlanik_cap: int = 0
 
-
 func _ready() -> void:
 	if Engine.is_editor_hint():
 		return
@@ -145,10 +144,8 @@ func _ready() -> void:
 	_watch_and_bake()
 	print("=== МИР КАРАМКЕНА: стена леса, полоса 220-1200 м, шаг ~5 м ===")
 
-
 func _exit_tree() -> void:
 	far_building = false
-
 
 func _find_player_node(root: Node) -> Node3D:
 	for candidate: String in ["player", "Player"]:
@@ -160,14 +157,12 @@ func _find_player_node(root: Node) -> Node3D:
 			return ch as Node3D
 	return null
 
-
 func _seg_count() -> int:
 	if paths_manager and is_instance_valid(paths_manager) and "cached_segments" in paths_manager:
 		var segs: Array = paths_manager.get("cached_segments")
 		if segs != null:
 			return segs.size()
 	return 0
-
 
 func _watch_and_bake() -> void:
 	var stable: int = 0
@@ -194,7 +189,6 @@ func _watch_and_bake() -> void:
 				_stream_start()
 			if far_forest_enabled and not far_ready:
 				_far_rebuild()
-
 
 func _bake_info_cache(seg_snapshot: int) -> void:
 	if info_building:
@@ -293,11 +287,9 @@ func _bake_info_cache(seg_snapshot: int) -> void:
 	info_building = false
 	print("=== КЭШ РАСТИТЕЛЬНОСТИ: %d ячеек готов ===" % INFO_TOTAL)
 
-
 func invalidate_vegetation_cache() -> void:
 	info_built_seg = -1
 	far_ready = false
-
 
 # ================= ДАЛЬНИЙ ЛЕС: 2 MultiMesh, 2 вызова =================
 
@@ -314,7 +306,6 @@ func _make_unit_billboard() -> ArrayMesh:
 	var m := st.commit()
 	m.custom_aabb = AABB(Vector3(-40.0, -40.0, -40.0), Vector3(80.0, 80.0, 80.0))
 	return m
-
 
 func _far_shader(tex_a: Texture2D, tex_b: Texture2D, fade_in_a: float, fade_in_b: float, fade_out: float) -> ShaderMaterial:
 	var sh := Shader.new()
@@ -333,38 +324,38 @@ varying float v_vis;
 varying float v_seed;
 varying float v_haze;
 void vertex() {
-	vec3 wp = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-	float sx = length(MODEL_MATRIX[0].xyz);
-	float sy = length(MODEL_MATRIX[1].xyz);
-	float d = length(wp.xz - CAMERA_POSITION_WORLD.xz);
-	float fin = smoothstep(fade_in_a, fade_in_b, d);
-	float fout = 1.0 - smoothstep(fade_out * 0.86, fade_out, d);
-	v_vis = fin * fout;
-	v_haze = smoothstep(fade_in_b, fade_out, d);
-	v_seed = fract(sin(dot(wp.xz, vec2(12.9898, 78.233))) * 43758.5453);
-	vec3 cam_right = normalize(INV_VIEW_MATRIX[0].xyz);
-	vec3 cam_up = normalize(INV_VIEW_MATRIX[1].xyz);
-	vec3 world = wp + cam_right * (VERTEX.x * sx * v_vis) + cam_up * (VERTEX.y * sy * v_vis);
-	VERTEX = (VIEW_MATRIX * vec4(world, 1.0)).xyz;
-	NORMAL = normalize((VIEW_MATRIX * vec4(normalize(CAMERA_POSITION_WORLD - wp), 0.0)).xyz);
+vec3 wp = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+float sx = length(MODEL_MATRIX[0].xyz);
+float sy = length(MODEL_MATRIX[1].xyz);
+float d = length(wp.xz - CAMERA_POSITION_WORLD.xz);
+float fin = smoothstep(fade_in_a, fade_in_b, d);
+float fout = 1.0 - smoothstep(fade_out * 0.86, fade_out, d);
+v_vis = fin * fout;
+v_haze = smoothstep(fade_in_b, fade_out, d);
+v_seed = fract(sin(dot(wp.xz, vec2(12.9898, 78.233))) * 43758.5453);
+vec3 cam_right = normalize(INV_VIEW_MATRIX[0].xyz);
+vec3 cam_up = normalize(INV_VIEW_MATRIX[1].xyz);
+vec3 world = wp + cam_right * (VERTEX.x * sx * v_vis) + cam_up * (VERTEX.y * sy * v_vis);
+VERTEX = (VIEW_MATRIX * vec4(world, 1.0)).xyz;
+NORMAL = normalize((VIEW_MATRIX * vec4(normalize(CAMERA_POSITION_WORLD - wp), 0.0)).xyz);
 }
 void fragment() {
-	if (v_vis <= 0.02 || !has_tex) discard;
-	vec4 s = (v_seed < 0.5) ? texture(imp_a, UV) : texture(imp_b, UV);
-	float min_c = min(s.r, min(s.g, s.b));
-	float white_cut = 1.0 - smoothstep(0.74, 0.90, min_c);
-	float a = clamp(s.a * white_cut * 1.5, 0.0, 1.0);
-	vec3 col = s.rgb * mix(0.72, 1.02, fract(v_seed * 7.3));
-	if (is_winter) {
-		float h = clamp(1.0 - UV.y, 0.0, 1.0);
-		col = mix(vec3(0.26, 0.24, 0.22), vec3(0.78, 0.84, 0.92), clamp(h * 0.62, 0.0, 0.78));
-	}
-	col = mix(col, haze_col, v_haze * 0.46);
-	ALBEDO = col;
-	ALPHA = a * v_vis;
-	ALPHA_SCISSOR_THRESHOLD = 0.30;
-	ROUGHNESS = 0.95;
-	SPECULAR = 0.0;
+if (v_vis <= 0.02 || !has_tex) discard;
+vec4 s = (v_seed < 0.5) ? texture(imp_a, UV) : texture(imp_b, UV);
+float min_c = min(s.r, min(s.g, s.b));
+float white_cut = 1.0 - smoothstep(0.74, 0.90, min_c);
+float a = clamp(s.a * white_cut * 1.5, 0.0, 1.0);
+vec3 col = s.rgb * mix(0.72, 1.02, fract(v_seed * 7.3));
+if (is_winter) {
+float h = clamp(1.0 - UV.y, 0.0, 1.0);
+col = mix(vec3(0.26, 0.24, 0.22), vec3(0.78, 0.84, 0.92), clamp(h * 0.62, 0.0, 0.78));
+}
+col = mix(col, haze_col, v_haze * 0.46);
+ALBEDO = col;
+ALPHA = a * v_vis;
+ALPHA_SCISSOR_THRESHOLD = 0.30;
+ROUGHNESS = 0.95;
+SPECULAR = 0.0;
 }
 """
 	var m := ShaderMaterial.new()
@@ -379,7 +370,6 @@ void fragment() {
 		m.set_shader_parameter("imp_b", tex_b)
 	return m
 
-
 func _far_no_cull(mmi: MultiMeshInstance3D) -> void:
 	mmi.ignore_occlusion_culling = true
 	mmi.extra_cull_margin = 16384.0
@@ -388,7 +378,6 @@ func _far_no_cull(mmi: MultiMeshInstance3D) -> void:
 	mmi.custom_aabb = AABB(Vector3(-far_bounds, -2000.0, -far_bounds), Vector3(far_bounds * 2.0, 4500.0, far_bounds * 2.0))
 	if "custom_aabb" in mmi.multimesh:
 		mmi.multimesh.set("custom_aabb", mmi.custom_aabb)
-
 
 func _build_far_forest_nodes() -> void:
 	var ta: Texture2D = load(LARCH_IMP_A) if ResourceLoader.exists(LARCH_IMP_A) else null
@@ -433,7 +422,6 @@ func _build_far_forest_nodes() -> void:
 	add_child(far_stlanik_mmi)
 	_far_no_cull(far_stlanik_mmi)
 
-
 func _far_rebuild() -> void:
 	if far_building or not far_forest_enabled or not info_ready:
 		return
@@ -449,7 +437,6 @@ func _far_rebuild() -> void:
 		_far_sample(center, radius, attempts, true))
 	WorkerThreadPool.add_task(func() -> void:
 		_far_sample(center, radius * 0.85, int(attempts * 0.75), false))
-
 
 # Полосы: near — стена с шагом ~5 м, mid — сплошной массив, far — текстура леса.
 func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool) -> void:
@@ -506,7 +493,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 		var lz: float = wz - oz
 		if maxf(absf(lx), absf(lz)) > safe:
 			continue
-
 		var veg: float = 0.0
 		if sat_w > 0 and sat_h > 0:
 			var u: float = clampf((lx + half) / map_size_meters, 0.0, 0.999)
@@ -521,7 +507,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 		var chance: float = clampf(floor_d + (1.0 - floor_d) * veg, 0.0, 1.0)
 		if rng.randf() > chance:
 			continue
-
 		var gy: float = _sample_surface_y(lx, lz) + oy
 		if gy <= -400.0 or gy > max_alt:
 			continue
@@ -542,7 +527,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 		if lakes_manager and is_instance_valid(lakes_manager):
 			if bool(lakes_manager.call("is_point_in_lake", wx, wz, 8.0)):
 				continue
-
 		var sc: float = rng.randf_range(0.80, 1.30)
 		var h: float = base_h * sc
 		var w: float = h * aspect
@@ -556,7 +540,6 @@ func _far_sample(center: Vector2, radius: float, attempts: int, want_trees: bool
 	far_mutex.lock()
 	far_done.append({"trees": want_trees, "buf": buf, "count": accepted})
 	far_mutex.unlock()
-
 
 func _far_flush() -> void:
 	if far_done.is_empty():
@@ -587,7 +570,6 @@ func _far_flush() -> void:
 			"лиственница" if want_trees else "стланик", cnt, cnt * 2])
 	far_ready = true
 	far_building = false
-
 
 func _stream_start() -> void:
 	var root := get_tree().current_scene
@@ -620,7 +602,6 @@ func _stream_start() -> void:
 	stream_burst_until = stream_now + BURST_LEN
 	print("=== ПОДГРУЗКА: систем %d | дальний пояс на одном MultiMesh ===" % stream_managers.size())
 
-
 func _stream_scan(root: Node) -> void:
 	stream_managers.clear()
 	stream_fades.clear()
@@ -651,7 +632,6 @@ func _stream_scan(root: Node) -> void:
 			continue
 		stream_managers.append({"node": n, "map": d, "ids": [], "cc": -1, "dirty": true})
 
-
 func _stream_nodes(m: Dictionary) -> void:
 	var n = m["node"]
 	if not is_instance_valid(n):
@@ -667,7 +647,6 @@ func _stream_nodes(m: Dictionary) -> void:
 			new_ids.append((ch as MultiMeshInstance3D).get_instance_id())
 	m["ids"] = new_ids
 
-
 func _stream_dict(m: Dictionary, key: String) -> Dictionary:
 	var n = m["node"]
 	if not is_instance_valid(n):
@@ -675,11 +654,9 @@ func _stream_dict(m: Dictionary, key: String) -> Dictionary:
 	var v = n.get(m["map"][key])
 	return v if v is Dictionary else {}
 
-
 func _stream_cell(m: Dictionary, w: Vector3) -> Vector2i:
 	var cs: float = float(m["node"].get("cell_size"))
 	return Vector2i(int(floorf(w.x / cs)), int(floorf(w.z / cs)))
-
 
 func _stream_dispatch(m: Dictionary, cell: Vector2i) -> void:
 	var n = m["node"]
@@ -695,7 +672,6 @@ func _stream_dispatch(m: Dictionary, cell: Vector2i) -> void:
 		return
 	n.call(m["map"]["dispatch"], cell)
 
-
 func _stream_teleport() -> void:
 	stream_burst_until = stream_now + BURST_LEN
 	for m: Dictionary in stream_managers:
@@ -708,7 +684,6 @@ func _stream_teleport() -> void:
 		n.set(m["map"]["center"], Vector2i(99999, 99999))
 		m["dirty"] = true
 
-
 func _stream_tick(delta: float) -> void:
 	stream_now += delta
 	if not stream_on:
@@ -718,7 +693,6 @@ func _stream_tick(delta: float) -> void:
 		if root:
 			tracked_player = _find_player_node(root)
 		return
-
 	stream_scan_cd -= delta
 	if stream_scan_cd <= 0.0:
 		stream_scan_cd = 4.0
@@ -732,7 +706,6 @@ func _stream_tick(delta: float) -> void:
 				if n != self and ("cell_size" in n) and not known.has(n) and ("in_flight_cells" in n or "in_flight_near" in n or "active_grass_cells" in n):
 					_stream_scan(root2)
 					break
-
 	var p: Vector3 = tracked_player.global_position
 	var step: float = Vector2(p.x - stream_prev.x, p.z - stream_prev.z).length()
 	if step > TELEPORT_DIST:
@@ -742,7 +715,6 @@ func _stream_tick(delta: float) -> void:
 		var inst := Vector2(p.x - stream_prev.x, p.z - stream_prev.z) / delta
 		stream_vel = stream_vel.lerp(inst, clampf(delta * 6.0, 0.0, 1.0))
 	stream_prev = p
-
 	var found_dead := false
 	for m: Dictionary in stream_managers:
 		_stream_nodes(m)
@@ -766,7 +738,6 @@ func _stream_tick(delta: float) -> void:
 	if found_dead:
 		for m: Dictionary in stream_managers:
 			m["dirty"] = true
-
 	var i: int = stream_fades.size() - 1
 	while i >= 0:
 		var f: Dictionary = stream_fades[i]
@@ -788,7 +759,6 @@ func _stream_tick(delta: float) -> void:
 			f["t"] = t
 			mm2.transparency = clampf(1.0 - t * t * (3.0 - 2.0 * t), 0.0, 1.0)
 		i -= 1
-
 	var burst: bool = stream_now < stream_burst_until
 	var ahead: Vector3 = p
 	if stream_vel.length() > 0.15:
@@ -818,7 +788,6 @@ func _stream_tick(delta: float) -> void:
 			if _stream_dict(m, "flight").size() >= conc:
 				break
 			_stream_dispatch(m, c)
-
 
 func _process(delta: float) -> void:
 	if Engine.is_editor_hint():
@@ -861,7 +830,6 @@ func _process(delta: float) -> void:
 			_far_rebuild()
 	_stream_tick(delta)
 
-
 func _rebuild_trail_texture(trail: PackedVector3Array, center: Vector3) -> void:
 	if not trail_img or not trail_tex or not snow_patch_mat:
 		return
@@ -878,7 +846,6 @@ func _rebuild_trail_texture(trail: PackedVector3Array, center: Vector3) -> void:
 			trail_img.set_pixel(ix, iz, Color(1, 0, 0, 1))
 	trail_tex.update(trail_img)
 	snow_patch_mat.set_shader_parameter("trail_origin", trail_origin)
-
 
 func _sample_surface_y(wx: float, wz: float) -> float:
 	if baked_heights.is_empty() or baked_grid_w < 2:
@@ -900,7 +867,6 @@ func _sample_surface_y(wx: float, wz: float) -> float:
 	if tx + tz <= 1.0:
 		return h00 + tx * (h10 - h00) + tz * (h01 - h00)
 	return h11 + (1.0 - tx) * (h01 - h11) + (1.0 - tz) * (h10 - h11)
-
 
 func get_terrain_sample_info(world_x: float, world_z: float) -> Dictionary:
 	var lx: float = world_x - terrain_offset.x
@@ -933,11 +899,10 @@ func get_terrain_sample_info(world_x: float, world_z: float) -> Dictionary:
 	if h0 <= -500.0:
 		return {"y": -999.0, "slope": 1.0, "valley": 0.0, "rock": 1.0, "normal": Vector3.UP, "is_road": false}
 	var hx: float = _sample_surface_y(lx + 4.0, lz) + terrain_offset.y
-	var hz: float = _sample_surface_y(lx, lz + 4.0) + terrain_offset.y
+	var hz: float = _sample_surface_y(lx, lz + 5.0) + terrain_offset.y
 	var nrm: Vector3 = Vector3(h0 - hx, 4.0, h0 - hz).normalized()
 	var slope: float = 1.0 - clampf(nrm.y, 0.0, 1.0)
 	return {"y": h0, "slope": slope, "valley": 0.0, "rock": smoothstep(0.20, 0.44, slope), "normal": nrm, "is_road": false}
-
 
 func _align_valley_under_zero(root: Node) -> void:
 	var mi := get_node_or_null("SeamlessTerrain") as Node3D
@@ -992,7 +957,6 @@ func _align_valley_under_zero(root: Node) -> void:
 			cb2.velocity = Vector3.ZERO
 			cb2.floor_max_angle = deg_to_rad(95.0)
 
-
 func _bake_tileable_field(size: int, terms: Array, seed_off: int) -> PackedFloat32Array:
 	var out := PackedFloat32Array()
 	out.resize(size * size)
@@ -1015,7 +979,6 @@ func _bake_tileable_field(size: int, terms: Array, seed_off: int) -> PackedFloat
 			out[z * size + x] = clampf(v / amp_sum * 0.5 + 0.5, 0.0, 1.0)
 	return out
 
-
 func _bake_detail_textures() -> void:
 	var macro_terms := [[1, 0, 1.0], [0, 1, 1.0], [2, 1, 0.72], [1, 2, 0.72], [3, 2, 0.46], [2, 3, 0.46], [5, 3, 0.24], [3, 5, 0.24]]
 	var micro_terms := [[3, 1, 1.0], [1, 4, 1.0], [5, 2, 0.70], [2, 6, 0.70], [8, 3, 0.44], [3, 9, 0.44], [11, 7, 0.22], [7, 12, 0.22]]
@@ -1024,25 +987,26 @@ func _bake_detail_textures() -> void:
 	var m1 := _bake_tileable_field(ms, macro_terms, 2)
 	var m2 := _bake_tileable_field(ms, macro_terms, 3)
 	var m3 := _bake_tileable_field(ms, macro_terms, 4)
-	var mimg := Image.create(ms, ms, false, Image.FORMAT_RGBA8)
+	var mimg := Image.create(ms, ms, true, Image.FORMAT_RGBA8)
 	for z in range(ms):
 		for x in range(ms):
 			var i: int = z * ms + x
 			mimg.set_pixel(x, z, Color(m0[i], m1[i], m2[i], m3[i]))
+	mimg.generate_mipmaps()
 	macro_tex = ImageTexture.create_from_image(mimg)
 	var us: int = 192
 	var u0 := _bake_tileable_field(us, micro_terms, 11)
 	var u1 := _bake_tileable_field(us, micro_terms, 12)
 	var u2 := _bake_tileable_field(us, micro_terms, 13)
 	var u3 := _bake_tileable_field(us, micro_terms, 14)
-	var uimg := Image.create(us, us, false, Image.FORMAT_RGBA8)
+	var uimg := Image.create(us, us, true, Image.FORMAT_RGBA8)
 	for z in range(us):
 		for x in range(us):
 			var i2: int = z * us + x
 			uimg.set_pixel(x, z, Color(u0[i2], u1[i2], u2[i2], u3[i2]))
+	uimg.generate_mipmaps()
 	micro_tex = ImageTexture.create_from_image(uimg)
 	print("=== РЕЛЬЕФ: детализация запечена ===")
-
 
 func _build_seamless_karamken() -> void:
 	map_size_meters = 61440.0
@@ -1142,6 +1106,7 @@ func _build_seamless_karamken() -> void:
 		sat_bytes = cached_sat_img.get_data()
 		sat_w = cached_sat_img.get_width()
 		sat_h = cached_sat_img.get_height()
+		cached_sat_img.generate_mipmaps()
 		cached_sat_tex = ImageTexture.create_from_image(cached_sat_img)
 		sat_tex = cached_sat_tex
 	for old in get_children():
@@ -1169,7 +1134,6 @@ func _build_seamless_karamken() -> void:
 	sh.code = """
 shader_type spatial;
 render_mode blend_mix, depth_draw_opaque, cull_back, diffuse_burley, specular_schlick_ggx;
-
 uniform sampler2D sat_tex : source_color, filter_linear_mipmap_anisotropic, repeat_disable;
 uniform sampler2D macro_tex : filter_linear_mipmap, repeat_enable;
 uniform sampler2D micro_tex : filter_linear_mipmap, repeat_enable;
@@ -1185,148 +1149,125 @@ uniform bool is_winter = false;
 uniform float macro_tile = 112.0;
 uniform float micro_tile = 9.0;
 uniform vec3 trail[250];
-
 varying vec3 v_world;
 varying vec3 v_normal_w;
 varying float v_local_h;
-
 void vertex() {
-	v_local_h = VERTEX.y;
-	v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	v_normal_w = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
+v_local_h = VERTEX.y;
+v_world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+v_normal_w = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
 }
-
 void fragment() {
-	vec3 sat_raw = texture(sat_tex, UV).rgb;
-	float blue_cast = max(0.0, sat_raw.b - max(sat_raw.r, sat_raw.g));
-	sat_raw.b -= blue_cast * 0.72;
-	sat_raw.r += blue_cast * 0.12;
-	float sat_luma = dot(sat_raw, vec3(0.299, 0.587, 0.114));
-	vec3 sat_col = mix(vec3(sat_luma), sat_raw, 1.24) * 0.94;
-
-	vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
-	vec4 mic = texture(micro_tex, v_world.xz / micro_tile);
-
-	float cam_dist = length(v_world - CAMERA_POSITION_WORLD);
-	float geo_fade = 1.0 - smoothstep(60.0, 280.0, cam_dist);
-	float mid_detail = 1.0 - smoothstep(220.0, 2400.0, cam_dist);
-	float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
-
-	float edge_warp = (mac.r - 0.5) * 0.18 + (mic.g - 0.5) * 0.05;
-	float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
-	float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
-	float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
-
-	vec3 far_col = sat_col * (0.82 + 0.32 * mac.r) * (0.88 + 0.24 * mac.g);
-
-	float mtn = smoothstep(135.0, 320.0, v_local_h);
-	float mtn_crag = 0.0;
-	if (mtn > 0.01) {
-		vec4 pv = texture(macro_tex, v_world.xz / 2150.0);
-		vec4 pm = texture(macro_tex, v_world.xz / 530.0);
-		vec4 pf = texture(macro_tex, v_world.xz / 132.0);
-		vec4 pc = texture(micro_tex, v_world.xz / 31.0);
-
-		float w_rust  = smoothstep(0.34, 0.66, pv.r);
-		float w_slate = smoothstep(0.36, 0.68, pv.g);
-		float w_gold  = smoothstep(0.32, 0.64, pv.b);
-		float w_green = smoothstep(0.40, 0.72, pv.a);
-		float wsum = max(0.001, w_rust + w_slate + w_gold + w_green);
-
-		vec3 c_rust  = vec3(0.408, 0.242, 0.152);
-		vec3 c_slate = vec3(0.252, 0.262, 0.282);
-		vec3 c_gold  = vec3(0.515, 0.422, 0.238);
-		vec3 c_green = vec3(0.192, 0.248, 0.144);
-		vec3 prov_col = (c_rust * w_rust + c_slate * w_slate + c_gold * w_gold + c_green * w_green) / wsum;
-
-		mtn_crag = pc.g * 0.55 + pf.g * 0.45;
-		prov_col *= 0.70 + 0.62 * mtn_crag;
-
-		float crest = smoothstep(0.40, 0.72, slope);
-		prov_col = mix(prov_col, prov_col * 1.32 + vec3(0.035), crest * 0.55);
-
-		float talus = smoothstep(0.15, 0.38, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
-		prov_col = mix(prov_col, vec3(0.400, 0.375, 0.335) * (0.80 + 0.42 * pc.b), talus * 0.72);
-
-		float hollow = 1.0 - smoothstep(0.19, 0.45, slope);
-		float scrub = hollow * (1.0 - smoothstep(320.0, 470.0, v_local_h)) * smoothstep(0.38, 0.74, pc.g);
-		prov_col = mix(prov_col, mix(vec3(0.094, 0.148, 0.080), vec3(0.184, 0.236, 0.112), pc.g), scrub * 0.88);
-
-		prov_col = mix(prov_col, sat_col * 1.55, 0.30);
-
-		float couloir = smoothstep(0.58, 0.88, pm.r) * hollow;
-		float snowp = smoothstep(600.0, 900.0, v_local_h) * couloir * smoothstep(0.50, 0.80, pm.b);
-		prov_col = mix(prov_col, vec3(0.90, 0.93, 0.97), clamp(snowp, 0.0, 1.0) * 0.93);
-
-		float sunf = clamp(dot(v_normal_w, normalize(vec3(0.55, 0.42, 0.72))), 0.0, 1.0);
-		prov_col *= 0.76 + 0.50 * sunf;
-		prov_col = mix(prov_col, prov_col * vec3(0.76, 0.83, 0.97), (1.0 - sunf) * 0.38);
-
-		far_col = mix(far_col, prov_col, mtn * 0.95);
+vec3 sat_raw = texture(sat_tex, UV).rgb;
+float blue_cast = max(0.0, sat_raw.b - max(sat_raw.r, sat_raw.g));
+sat_raw.b -= blue_cast * 0.72;
+sat_raw.r += blue_cast * 0.12;
+float sat_luma = dot(sat_raw, vec3(0.299, 0.587, 0.114));
+vec3 sat_col = mix(vec3(sat_luma), sat_raw, 1.24) * 0.94;
+vec4 mac = texture(macro_tex, v_world.xz / macro_tile);
+vec4 mic = texture(micro_tex, v_world.xz / micro_tile);
+float cam_dist = length(v_world - CAMERA_POSITION_WORLD);
+float geo_fade = 1.0 - smoothstep(60.0, 280.0, cam_dist);
+float mid_detail = 1.0 - smoothstep(220.0, 2400.0, cam_dist);
+float slope = 1.0 - clamp(v_normal_w.y, 0.0, 1.0);
+float edge_warp = (mac.r - 0.5) * 0.18 + (mic.g - 0.5) * 0.05;
+float high_peak = smoothstep(430.0, 900.0, v_local_h + edge_warp * 280.0);
+float steep = smoothstep(0.24, 0.54, slope + edge_warp * 0.5);
+float rock_mask = clamp(max(steep, high_peak * 0.9), 0.0, 1.0);
+vec3 far_col = sat_col * (0.82 + 0.32 * mac.r) * (0.88 + 0.24 * mac.g);
+float mtn = smoothstep(135.0, 320.0, v_local_h);
+float mtn_crag = 0.0;
+if (mtn > 0.01) {
+	vec4 pv = texture(macro_tex, v_world.xz / 2150.0);
+	vec4 pm = texture(macro_tex, v_world.xz / 530.0);
+	vec4 pf = texture(macro_tex, v_world.xz / 132.0);
+	vec4 pc = texture(micro_tex, v_world.xz / 31.0);
+	float w_rust  = smoothstep(0.34, 0.66, pv.r);
+	float w_slate = smoothstep(0.36, 0.68, pv.g);
+	float w_gold  = smoothstep(0.32, 0.64, pv.b);
+	float w_green = smoothstep(0.40, 0.72, pv.a);
+	float wsum = max(0.001, w_rust + w_slate + w_gold + w_green);
+	vec3 c_rust  = vec3(0.408, 0.242, 0.152);
+	vec3 c_slate = vec3(0.252, 0.262, 0.282);
+	vec3 c_gold  = vec3(0.515, 0.422, 0.238);
+	vec3 c_green = vec3(0.192, 0.248, 0.144);
+	vec3 prov_col = (c_rust * w_rust + c_slate * w_slate + c_gold * w_gold + c_green * w_green) / wsum;
+	mtn_crag = pc.g * 0.55 + pf.g * 0.45;
+	prov_col *= 0.70 + 0.62 * mtn_crag;
+	float crest = smoothstep(0.40, 0.72, slope);
+	prov_col = mix(prov_col, prov_col * 1.32 + vec3(0.035), crest * 0.55);
+	float talus = smoothstep(0.15, 0.38, slope) * (1.0 - crest) * smoothstep(0.34, 0.78, pf.b);
+	prov_col = mix(prov_col, vec3(0.400, 0.375, 0.335) * (0.80 + 0.42 * pc.b), talus * 0.72);
+	float hollow = 1.0 - smoothstep(0.19, 0.45, slope);
+	float scrub = hollow * (1.0 - smoothstep(320.0, 470.0, v_local_h)) * smoothstep(0.38, 0.74, pc.g);
+	prov_col = mix(prov_col, mix(vec3(0.094, 0.148, 0.080), vec3(0.184, 0.236, 0.112), pc.g), scrub * 0.88);
+	prov_col = mix(prov_col, sat_col * 1.55, 0.30);
+	float couloir = smoothstep(0.58, 0.88, pm.r) * hollow;
+	float snowp = smoothstep(600.0, 900.0, v_local_h) * couloir * smoothstep(0.50, 0.80, pm.b);
+	prov_col = mix(prov_col, vec3(0.90, 0.93, 0.97), clamp(snowp, 0.0, 1.0) * 0.93);
+	float sunf = clamp(dot(v_normal_w, normalize(vec3(0.55, 0.42, 0.72))), 0.0, 1.0);
+	prov_col *= 0.76 + 0.50 * sunf;
+	prov_col = mix(prov_col, prov_col * vec3(0.76, 0.83, 0.97), (1.0 - sunf) * 0.38);
+	far_col = mix(far_col, prov_col, mtn * 0.95);
+}
+far_col = mix(far_col, vec3(0.50, 0.55, 0.58), smoothstep(1600.0, 17000.0, cam_dist) * 0.30);
+vec3 ground_col = far_col;
+vec3 rock_col = far_col;
+if (has_geo_tex && geo_fade > 0.01) {
+	vec2 wp = v_world.xz + (mac.ba - 0.5) * 16.0;
+	float tussock = mic.r;
+	if (rock_mask < 0.97) {
+		vec3 duff = texture(tex_duff, wp * 1.15).rgb;
+		vec3 gravel = texture(tex_gravel, wp * 0.65).rgb;
+		vec3 shards_g = texture(tex_shards, wp * 0.48).rgb;
+		vec3 forest = mix(duff * vec3(0.58, 0.54, 0.44), duff * vec3(0.94, 0.86, 0.66), mac.a);
+		forest = mix(forest, vec3(0.15, 0.23, 0.11) * (0.75 + 0.5 * tussock), mac.g * 0.68);
+		forest = mix(forest, vec3(0.42, 0.45, 0.36) * (0.80 + 0.4 * tussock), mic.a * 0.62);
+		vec3 stony = mix(gravel, shards_g, mac.b);
+		float grav_w = clamp(mic.b * 0.78 + smoothstep(0.12, 0.32, slope + edge_warp * 0.55) * 0.55, 0.0, 0.88);
+		ground_col = mix(forest, stony * 0.88, grav_w) * (0.82 + 0.24 * tussock);
 	}
-
-	far_col = mix(far_col, vec3(0.50, 0.55, 0.58), smoothstep(1600.0, 17000.0, cam_dist) * 0.30);
-
-	vec3 ground_col = far_col;
-	vec3 rock_col = far_col;
-
-	if (has_geo_tex && geo_fade > 0.01) {
-		vec2 wp = v_world.xz + (mac.ba - 0.5) * 16.0;
-		float tussock = mic.r;
-		if (rock_mask < 0.97) {
-			vec3 duff = texture(tex_duff, wp * 1.15).rgb;
-			vec3 gravel = texture(tex_gravel, wp * 0.65).rgb;
-			vec3 shards_g = texture(tex_shards, wp * 0.48).rgb;
-			vec3 forest = mix(duff * vec3(0.58, 0.54, 0.44), duff * vec3(0.94, 0.86, 0.66), mac.a);
-			forest = mix(forest, vec3(0.15, 0.23, 0.11) * (0.75 + 0.5 * tussock), mac.g * 0.68);
-			forest = mix(forest, vec3(0.42, 0.45, 0.36) * (0.80 + 0.4 * tussock), mic.a * 0.62);
-			vec3 stony = mix(gravel, shards_g, mac.b);
-			float grav_w = clamp(mic.b * 0.78 + smoothstep(0.12, 0.32, slope + edge_warp * 0.55) * 0.55, 0.0, 0.88);
-			ground_col = mix(forest, stony * 0.88, grav_w) * (0.82 + 0.24 * tussock);
-		}
-		if (rock_mask > 0.03) {
-			vec3 slate = texture(tex_slate, wp * 0.85).rgb;
-			vec3 shards_r = texture(tex_shards, wp * 0.95).rgb;
-			vec3 ochre_t = texture(tex_ochre, wp * 0.90).rgb;
-			vec3 rust_t = texture(tex_rust, wp * 0.90).rgb;
-			vec3 violet = texture(tex_violet, wp * 0.85).rgb;
-			vec3 base = mix(slate, shards_r, mac.b);
-			vec3 warm = mix(ochre_t, rust_t, mic.a);
-			vec3 geo_rock = mix(base, warm, 0.50 + 0.30 * mac.g);
-			geo_rock = mix(geo_rock, violet, smoothstep(0.62, 0.92, mac.a) * 0.22);
-			geo_rock *= 0.86 * (0.84 + 0.30 * mac.r);
-			rock_col = mix(far_col, geo_rock, 0.88);
-		}
+	if (rock_mask > 0.03) {
+		vec3 slate = texture(tex_slate, wp * 0.85).rgb;
+		vec3 shards_r = texture(tex_shards, wp * 0.95).rgb;
+		vec3 ochre_t = texture(tex_ochre, wp * 0.90).rgb;
+		vec3 rust_t = texture(tex_rust, wp * 0.90).rgb;
+		vec3 violet = texture(tex_violet, wp * 0.85).rgb;
+		vec3 base = mix(slate, shards_r, mac.b);
+		vec3 warm = mix(ochre_t, rust_t, mic.a);
+		vec3 geo_rock = mix(base, warm, 0.50 + 0.30 * mac.g);
+		geo_rock = mix(geo_rock, violet, smoothstep(0.62, 0.92, mac.a) * 0.22);
+		geo_rock *= 0.86 * (0.84 + 0.30 * mac.r);
+		rock_col = mix(far_col, geo_rock, 0.88);
 	}
-
-	vec3 summer_col = mix(far_col, mix(ground_col, rock_col, rock_mask), geo_fade * 0.94);
-
-	if (is_winter) {
-		float h_snow = clamp(mac.b * 0.45 + mac.r * 0.35 + mic.r * 0.20, 0.0, 1.0);
-		vec3 snow_col = mix(vec3(0.40, 0.52, 0.70), vec3(0.70, 0.79, 0.90), smoothstep(0.22, 0.54, h_snow));
-		snow_col = mix(snow_col, vec3(0.86, 0.90, 0.96), smoothstep(0.54, 0.82, h_snow));
-		float bush_mask = smoothstep(0.05, 0.16, sat_raw.g - max(sat_raw.r, sat_raw.b) * 0.96)
-			* smoothstep(25.0, 260.0, v_local_h) * (1.0 - high_peak);
-		vec3 bush_snow = mix(snow_col, vec3(0.14, 0.21, 0.19), bush_mask * clamp(mic.g * 1.4, 0.0, 0.78));
-		float wind_scour = clamp(max(smoothstep(0.16, 0.40, slope), high_peak * 0.94), 0.0, 1.0);
-		float bare_w = clamp(wind_scour * (0.56 + 0.62 * mac.a), 0.0, 0.96);
-		vec3 winter_col = mix(bush_snow, rock_col * 0.76, bare_w);
-		float ridge_c = smoothstep(0.10, 0.45, slope);
-		ALBEDO = mix(winter_col, winter_col * vec3(0.76, 0.82, 0.92), ridge_c * 0.48);
-		ROUGHNESS = clamp(mix(0.86, 0.95, bare_w), 0.70, 0.98);
-		SPECULAR = 0.12 * mid_detail;
-		float wh = mic.r * 0.20 + mtn_crag * mtn * 0.55;
-		NORMAL_MAP = normalize(vec3(-dFdx(wh) * 3.0, -dFdy(wh) * 3.0, 1.0)) * 0.5 + 0.5;
-		NORMAL_MAP_DEPTH = 0.34 * max(geo_fade, mtn * 0.7);
-	} else {
-		ALBEDO = summer_col;
-		float micro_h = mic.r * 0.20 + mtn_crag * mtn * 0.66 + dot(summer_col, vec3(0.299, 0.587, 0.114)) * 0.55;
-		float bump_gain = mix(2.8, 6.6, max(rock_mask, mtn)) * (0.40 + 0.60 * mid_detail);
-		NORMAL_MAP = normalize(vec3(-dFdx(micro_h) * bump_gain, -dFdy(micro_h) * bump_gain, 1.0)) * 0.5 + 0.5;
-		NORMAL_MAP_DEPTH = mix(0.45, 0.95, max(rock_mask, mtn)) * (0.40 + 0.60 * mid_detail);
-		ROUGHNESS = clamp(mix(0.92, 0.96, rock_mask) + (mic.b - 0.5) * 0.05, 0.76, 0.98);
-		SPECULAR = mix(0.03, 0.09, rock_mask) * mid_detail;
-	}
+}
+vec3 summer_col = mix(far_col, mix(ground_col, rock_col, rock_mask), geo_fade * 0.94);
+if (is_winter) {
+	float h_snow = clamp(mac.b * 0.45 + mac.r * 0.35 + mic.r * 0.20, 0.0, 1.0);
+	vec3 snow_col = mix(vec3(0.40, 0.52, 0.70), vec3(0.70, 0.79, 0.90), smoothstep(0.22, 0.54, h_snow));
+	snow_col = mix(snow_col, vec3(0.86, 0.90, 0.96), smoothstep(0.54, 0.82, h_snow));
+	float bush_mask = smoothstep(0.05, 0.16, sat_raw.g - max(sat_raw.r, sat_raw.b) * 0.96)
+		* smoothstep(25.0, 260.0, v_local_h) * (1.0 - high_peak);
+	vec3 bush_snow = mix(snow_col, vec3(0.14, 0.21, 0.19), bush_mask * clamp(mic.g * 1.4, 0.0, 0.78));
+	float wind_scour = clamp(max(smoothstep(0.16, 0.40, slope), high_peak * 0.94), 0.0, 1.0);
+	float bare_w = clamp(wind_scour * (0.56 + 0.62 * mac.a), 0.0, 0.96);
+	vec3 winter_col = mix(bush_snow, rock_col * 0.76, bare_w);
+	float ridge_c = smoothstep(0.10, 0.45, slope);
+	ALBEDO = mix(winter_col, winter_col * vec3(0.76, 0.82, 0.92), ridge_c * 0.48);
+	ROUGHNESS = clamp(mix(0.86, 0.95, bare_w), 0.70, 0.98);
+	SPECULAR = 0.12 * mid_detail;
+	float wh = mic.r * 0.20 + mtn_crag * mtn * 0.55;
+	NORMAL_MAP = normalize(vec3(-dFdx(wh) * 3.0, -dFdy(wh) * 3.0, 1.0)) * 0.5 + 0.5;
+	NORMAL_MAP_DEPTH = 0.34 * max(geo_fade, mtn * 0.7);
+} else {
+	ALBEDO = summer_col;
+	float micro_h = mic.r * 0.20 + mtn_crag * mtn * 0.66 + dot(summer_col, vec3(0.299, 0.587, 0.114)) * 0.55;
+	float bump_gain = mix(2.8, 6.6, max(rock_mask, mtn)) * (0.40 + 0.60 * mid_detail);
+	NORMAL_MAP = normalize(vec3(-dFdx(micro_h) * bump_gain, -dFdy(micro_h) * bump_gain, 1.0)) * 0.5 + 0.5;
+	NORMAL_MAP_DEPTH = mix(0.45, 0.95, max(rock_mask, mtn)) * (0.40 + 0.60 * mid_detail);
+	ROUGHNESS = clamp(mix(0.92, 0.96, rock_mask) + (mic.b - 0.5) * 0.05, 0.76, 0.98);
+	SPECULAR = mix(0.03, 0.09, rock_mask) * mid_detail;
+}
 }
 """
 	var mat := ShaderMaterial.new()
@@ -1428,7 +1369,6 @@ void fragment() {
 		cs.owner = get_tree().edited_scene_root
 	print("=== РЕЛЬЕФ: кусков %d | гребни и кулуары запечены ===" % (cps * cps))
 
-
 func _build_highres_snow_patch() -> void:
 	if snow_patch:
 		snow_patch.queue_free()
@@ -1458,73 +1398,69 @@ varying float v_d;
 varying float v_h;
 varying float v_edge_fade;
 varying vec2 v_wp_xz;
-
 float get_exact_triangle_y(vec2 world_xz) {
-	vec2 local_xz = world_xz - terrain_offset.xz;
-	vec2 uv = clamp((local_xz + vec2(map_size * 0.5)) / map_size, vec2(0.0), vec2(1.0));
-	vec2 gp = uv * grid_res;
-	vec2 cell = floor(gp);
-	vec2 f = fract(gp);
-	float dim = grid_res + 1.0;
-	float h00 = texture(height_tex, (cell + vec2(0.5, 0.5)) / dim).r;
-	float h10 = texture(height_tex, (cell + vec2(1.5, 0.5)) / dim).r;
-	float h01 = texture(height_tex, (cell + vec2(0.5, 1.5)) / dim).r;
-	float h11 = texture(height_tex, (cell + vec2(1.5, 1.5)) / dim).r;
-	float h;
-	if (f.x + f.y <= 1.0) {
-		h = h00 + f.x * (h10 - h00) + f.y * (h01 - h00);
-	} else {
-		h = h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11);
-	}
-	return h + terrain_offset.y;
+vec2 local_xz = world_xz - terrain_offset.xz;
+vec2 uv = clamp((local_xz + vec2(map_size * 0.5)) / map_size, vec2(0.0), vec2(1.0));
+vec2 gp = uv * grid_res;
+vec2 cell = floor(gp);
+vec2 f = fract(gp);
+float dim = grid_res + 1.0;
+float h00 = texture(height_tex, (cell + vec2(0.5, 0.5)) / dim).r;
+float h10 = texture(height_tex, (cell + vec2(1.5, 0.5)) / dim).r;
+float h01 = texture(height_tex, (cell + vec2(0.5, 1.5)) / dim).r;
+float h11 = texture(height_tex, (cell + vec2(1.5, 1.5)) / dim).r;
+float h;
+if (f.x + f.y <= 1.0) {
+h = h00 + f.x * (h10 - h00) + f.y * (h01 - h00);
+} else {
+h = h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11);
 }
-
+return h + terrain_offset.y;
+}
 float get_snow_h(vec2 xz, out float ind, out float dr) {
-	dr = texture(micro_tex, xz / micro_tile).r;
-	float h = dr * 0.15 + texture(micro_tex, xz / (micro_tile * 0.31)).g * 0.025;
-	vec2 tuv = (xz - trail_origin) / trail_size + vec2(0.5);
-	ind = 0.0;
-	if (tuv.x > 0.0 && tuv.x < 1.0 && tuv.y > 0.0 && tuv.y < 1.0) {
-		ind = texture(trail_tex, tuv).r;
-	}
-	ind = max(ind, smoothstep(0.42, 0.10, distance(xz, player_pos.xz)));
-	return max(0.005, h - ind * 0.13);
+dr = texture(micro_tex, xz / micro_tile).r;
+float h = dr * 0.15 + texture(micro_tex, xz / (micro_tile * 0.31)).g * 0.025;
+vec2 tuv = (xz - trail_origin) / trail_size + vec2(0.5);
+ind = 0.0;
+if (tuv.x > 0.0 && tuv.x < 1.0 && tuv.y > 0.0 && tuv.y < 1.0) {
+ind = texture(trail_tex, tuv).r;
 }
-
+ind = max(ind, smoothstep(0.42, 0.10, distance(xz, player_pos.xz)));
+return max(0.005, h - ind * 0.13);
+}
 void vertex() {
-	vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	v_edge_fade = 1.0 - smoothstep(0.55, 0.96, length(VERTEX.xz) / 28.0);
-	v_wp_xz = wp.xz;
-	float ind;
-	float dr;
-	float sh = get_snow_h(wp.xz, ind, dr);
-	float base_y = get_exact_triangle_y(wp.xz);
-	VERTEX.y = base_y + sh * v_edge_fade + 0.015;
-	v_d = ind * v_edge_fade;
-	v_h = dr;
-	float e = 0.16;
-	float d1; float d2;
-	float hx = get_exact_triangle_y(wp.xz + vec2(e, 0.0)) + get_snow_h(wp.xz + vec2(e, 0.0), d1, d2) * v_edge_fade;
-	float hz = get_exact_triangle_y(wp.xz + vec2(0.0, e)) + get_snow_h(wp.xz + vec2(0.0, e), d1, d2) * v_edge_fade;
-	float h0 = base_y + sh * v_edge_fade;
-	NORMAL = normalize(vec3(h0 - hx, e, h0 - hz));
+vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+v_edge_fade = 1.0 - smoothstep(0.55, 0.96, length(VERTEX.xz) / 28.0);
+v_wp_xz = wp.xz;
+float ind;
+float dr;
+float sh = get_snow_h(wp.xz, ind, dr);
+float base_y = get_exact_triangle_y(wp.xz);
+VERTEX.y = base_y + sh * v_edge_fade + 0.015;
+v_d = ind * v_edge_fade;
+v_h = dr;
+float e = 0.16;
+float d1; float d2;
+float hx = get_exact_triangle_y(wp.xz + vec2(e, 0.0)) + get_snow_h(wp.xz + vec2(e, 0.0), d1, d2) * v_edge_fade;
+float hz = get_exact_triangle_y(wp.xz + vec2(0.0, e)) + get_snow_h(wp.xz + vec2(0.0, e), d1, d2) * v_edge_fade;
+float h0 = base_y + sh * v_edge_fade;
+NORMAL = normalize(vec3(h0 - hx, e, h0 - hz));
 }
-
 void fragment() {
-	if (v_edge_fade < 0.01) discard;
-	vec4 mic = texture(micro_tex, v_wp_xz / (micro_tile * 0.22));
-	float sparkle = smoothstep(0.88, 0.99, mic.a);
-	vec3 col = mix(vec3(0.42, 0.54, 0.72), vec3(0.76, 0.83, 0.93), smoothstep(0.18, 0.48, v_h));
-	col = mix(col, vec3(0.92, 0.95, 0.99), smoothstep(0.48, 0.75, v_h));
-	col = mix(col, vec3(0.28, 0.38, 0.56), v_d * 0.88);
-	col -= (1.0 - mic.r) * 0.04;
-	col += vec3(0.16, 0.18, 0.22) * sparkle;
-	ALBEDO = col;
-	ALPHA = v_edge_fade;
-	NORMAL_MAP = normalize(vec3(-dFdx(mic.r) * 1.4, -dFdy(mic.r) * 1.4, 1.0)) * 0.5 + 0.5;
-	NORMAL_MAP_DEPTH = 0.35;
-	ROUGHNESS = 0.84;
-	SPECULAR = 0.18;
+if (v_edge_fade < 0.01) discard;
+vec4 mic = texture(micro_tex, v_wp_xz / (micro_tile * 0.22));
+float sparkle = smoothstep(0.88, 0.99, mic.a);
+vec3 col = mix(vec3(0.42, 0.54, 0.72), vec3(0.76, 0.83, 0.93), smoothstep(0.18, 0.48, v_h));
+col = mix(col, vec3(0.92, 0.95, 0.99), smoothstep(0.48, 0.75, v_h));
+col = mix(col, vec3(0.28, 0.38, 0.56), v_d * 0.88);
+col -= (1.0 - mic.r) * 0.04;
+col += vec3(0.16, 0.18, 0.22) * sparkle;
+ALBEDO = col;
+ALPHA = v_edge_fade;
+NORMAL_MAP = normalize(vec3(-dFdx(mic.r) * 1.4, -dFdy(mic.r) * 1.4, 1.0)) * 0.5 + 0.5;
+NORMAL_MAP_DEPTH = 0.35;
+ROUGHNESS = 0.84;
+SPECULAR = 0.18;
 }
 """
 	snow_patch_mat = ShaderMaterial.new()
