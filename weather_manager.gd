@@ -61,7 +61,6 @@ var live_is_day: bool = false
 var live_hour: int = 12
 var data_loaded: bool = false
 
-
 func _ready() -> void:
 	var root := get_tree().current_scene
 	if root:
@@ -101,7 +100,6 @@ func _ready() -> void:
 			http.request_completed.connect(_on_weather)
 		_request_karamken_weather()
 
-
 # Бесшовная текстура облаков: сумма синусов с целыми частотами.
 # Запекается один раз, шейдер неба больше не считает синусы на пиксель.
 func _bake_cloud_texture() -> void:
@@ -138,9 +136,8 @@ func _bake_cloud_texture() -> void:
 			var i: int = z * size + x
 			img.set_pixel(x, z, Color(fields[0][i], fields[1][i], 0.0, 1.0))
 	cloud_tex = ImageTexture.create_from_image(img)
-	print("=== ПОГОДА: облака запечены | объёмный туман %s | свечение %s ===" % [
-		"ВКЛ" if enable_volumetric_fog else "ВЫКЛ", "ВКЛ" if enable_glow else "ВЫКЛ"])
-
+	print("=== ПОГОДА: облака запечены | туман с 6000 м | объёмный туман %s ===" % [
+		"ВКЛ" if enable_volumetric_fog else "ВЫКЛ"])
 
 func _build_lightning() -> void:
 	lightning_light = OmniLight3D.new()
@@ -149,7 +146,6 @@ func _build_lightning() -> void:
 	lightning_light.omni_range = 450.0
 	lightning_light.position = Vector3(0, 65, -80)
 	add_child(lightning_light)
-
 
 func _build_realistic_moon() -> void:
 	moon_visual = MeshInstance3D.new()
@@ -212,7 +208,6 @@ void fragment() {
 	moon_visual.mesh = quad
 	moon_visual.visible = false
 
-
 func _build_sun_and_rays() -> void:
 	sun_visual = MeshInstance3D.new()
 	sun_visual.custom_aabb = AABB(Vector3(-30000, -30000, -30000), Vector3(60000, 60000, 60000))
@@ -248,7 +243,6 @@ void fragment() {
 	sun_mat.shader = sh
 	quad.material = sun_mat
 	sun_visual.mesh = quad
-
 
 func _setup_sky_clouds() -> void:
 	if not world_env:
@@ -294,7 +288,6 @@ void sky() {
 	if cloud_tex:
 		sky_shader_mat.set_shader_parameter("cloud_tex", cloud_tex)
 	env.sky.sky_material = sky_shader_mat
-
 
 func _build_3d_stars() -> void:
 	stars_dome = MultiMeshInstance3D.new()
@@ -369,14 +362,12 @@ void fragment() {
 	stars_dome.visible = false
 	_update_sky_astronomy()
 
-
 func _update_sky_astronomy() -> void:
 	if not stars_dome:
 		return
 	var jd: float = Time.get_unix_time_from_system() / 86400.0 + 2440587.5
 	var lst_deg: float = fmod(fmod(280.46061837 + 360.98564736629 * (jd - 2451545.0), 360.0) + longitude + 360.0, 360.0)
 	stars_dome.transform.basis = Basis().rotated(Vector3.UP, deg_to_rad(-lst_deg)).rotated(Vector3.RIGHT, deg_to_rad(-(90.0 - latitude)))
-
 
 func _update_moon_astronomy() -> void:
 	if not moon_visual or not moon_mat:
@@ -417,7 +408,7 @@ func _update_moon_astronomy() -> void:
 	var moon_lat: float = deg_to_rad(5.128 * sin(deg_to_rad(93.272 + 13.229350 * d)))
 	var obliq: float = deg_to_rad(23.439 - 0.0000004 * d)
 	var ra: float = atan2(sin(moon_lon) * cos(obliq) - tan(moon_lat) * sin(obliq), cos(moon_lon))
-	var dec: float = asin(sin(moon_lat) * cos(obliq) + cos(moon_lat) * sin(obliq) * sin(moon_lon))
+	var dec: float = asin(sin(moon_lat) * cos(obliq) + cos(moon_lat) * cos(obliq) * sin(moon_lon))
 	var lst: float = deg_to_rad(fmod(fmod(280.46061837 + 360.98564736629 * d, 360.0) + longitude + 360.0, 360.0))
 	var ha: float = lst - ra
 	var lat_r: float = deg_to_rad(latitude)
@@ -426,7 +417,6 @@ func _update_moon_astronomy() -> void:
 	moon_visual.global_position = origin + Vector3(cos(alt) * sin(az), sin(alt), -cos(alt) * cos(az)).normalized() * 19500.0
 	moon_visual.visible = (alpha_val > 0.01) and (alt > -0.05)
 
-
 func _request_karamken_weather() -> void:
 	if not http:
 		return
@@ -434,7 +424,6 @@ func _request_karamken_weather() -> void:
 		http.cancel_request()
 	var url := "https://api.open-meteo.com/v1/forecast?latitude=%s&longitude=%s&current=temperature_2m,weather_code,wind_speed_10m,is_day&timezone=auto" % [latitude, longitude]
 	http.request(url)
-
 
 func _on_weather(_res: int, code_http: int, _h: PackedStringArray, body: PackedByteArray) -> void:
 	if code_http != 200:
@@ -470,13 +459,11 @@ func _on_weather(_res: int, code_http: int, _h: PackedStringArray, body: PackedB
 	if is_karamken_mode:
 		_sync_karamken_state()
 
-
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_F1:
 		if menu_panel:
 			menu_panel.visible = not menu_panel.visible
 			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE if menu_panel.visible else Input.MOUSE_MODE_CAPTURED
-
 
 func _build_f1_menu() -> void:
 	var layer := CanvasLayer.new()
@@ -534,7 +521,6 @@ func _build_f1_menu() -> void:
 	right.add_child(glow_btn)
 	_add_btn(right, "🌍 Применить погоду Карамкена", _apply_karamken_live)
 
-
 func _add_btn(parent: Control, text: String, cb: Callable) -> void:
 	var b := Button.new()
 	b.text = text
@@ -542,12 +528,10 @@ func _add_btn(parent: Control, text: String, cb: Callable) -> void:
 	b.pressed.connect(cb)
 	parent.add_child(b)
 
-
 func _set_auto_cycle(enabled: bool) -> void:
 	auto_cycle_enabled = enabled
 	if auto_btn:
 		auto_btn.text = "🔄 Авто-цикл: ВКЛ" if enabled else "⏸ Авто-цикл: ПАУЗА"
-
 
 func _set_manual(h: float, w: Weather, c: CloudType) -> void:
 	_set_auto_cycle(false)
@@ -555,7 +539,6 @@ func _set_manual(h: float, w: Weather, c: CloudType) -> void:
 	game_hour = h
 	current_weather = w
 	current_cloud_type = c
-
 
 func _sync_karamken_state() -> void:
 	_set_winter(live_temp <= 0.0)
@@ -586,14 +569,12 @@ func _sync_karamken_state() -> void:
 		var lt := Time.get_time_dict_from_system()
 		game_hour = float(lt["hour"]) + float(lt["minute"]) / 60.0
 
-
 func _apply_karamken_live() -> void:
 	_set_auto_cycle(false)
 	is_karamken_mode = true
 	if not data_loaded:
 		_request_karamken_weather()
 	_sync_karamken_state()
-
 
 func _pick_next_realistic_weather() -> void:
 	var r := randf()
@@ -622,7 +603,6 @@ func _pick_next_realistic_weather() -> void:
 			current_weather = Weather.CLEAR if r < 0.55 else Weather.CUMULUS
 			current_cloud_type = CloudType.CIRRUS if current_weather == Weather.CLEAR else CloudType.CUMULUS
 			weather_timer = randf_range(45.0, 75.0)
-
 
 func _update_smooth_atmosphere(dt_step: float) -> void:
 	var is_storm_w := (current_weather == Weather.OVERCAST or current_weather == Weather.THUNDERSTORM or current_weather == Weather.RAINY or current_weather == Weather.SNOWY)
@@ -683,10 +663,12 @@ func _update_smooth_atmosphere(dt_step: float) -> void:
 			env.glow_hdr_threshold = 1.25
 			env.glow_intensity = 0.45
 			env.glow_bloom = 0.18
+		# ТУМАН ОТОДВИНУТ: НЕ ПЕРЕКРАШИВАЕТ ГОРЫ ПОВЕРХ СНИМКА.
+		# БЫЛО 1800 / 13500 / 1.45 — СОПКИ В 5-10 КМ СТАНОВИЛИСЬ БЕЛО-ГОЛУБЫМИ.
 		env.fog_mode = Environment.FOG_MODE_DEPTH
-		env.fog_depth_curve = 1.45
-		env.fog_depth_begin = lerpf(1800.0, 3.0, f_curve)
-		env.fog_depth_end = lerpf(13500.0, 32.0, f_curve)
+		env.fog_depth_curve = lerpf(2.6, 1.0, f_curve)
+		env.fog_depth_begin = lerpf(6000.0, 3.0, f_curve)
+		env.fog_depth_end = lerpf(42000.0, 32.0, f_curve)
 		env.fog_sky_affect = lerpf(0.35, 0.92, smoothstep(0.15, 0.95, f_curve))
 		env.fog_light_color = hor_c.lerp(Color(0.75, 0.88, 1.0), clampf(lightning_flash * 0.6, 0.0, 1.0))
 		env.fog_enabled = true
@@ -712,7 +694,6 @@ func _update_smooth_atmosphere(dt_step: float) -> void:
 			precip_mat.albedo_color.a = p_c * (0.85 if active_precip_is_snow else 0.45)
 		rain.emitting = p_c > 0.005
 
-
 func _find_terrain_material() -> ShaderMaterial:
 	if terrain_mat_ref and is_instance_valid(terrain_mat_ref):
 		return terrain_mat_ref
@@ -731,7 +712,6 @@ func _find_terrain_material() -> ShaderMaterial:
 				terrain_mat_ref = t.material_override as ShaderMaterial
 				return terrain_mat_ref
 	return null
-
 
 func _set_winter(winter: bool) -> void:
 	is_winter = winter
@@ -758,7 +738,6 @@ func _set_winter(winter: bool) -> void:
 		var grass := root.find_child("GrassField", true, false)
 		if grass and grass is Node3D:
 			(grass as Node3D).visible = false
-
 
 func _process(delta: float) -> void:
 	if auto_cycle_enabled:
@@ -805,7 +784,6 @@ func _process(delta: float) -> void:
 			trail.remove_at(0)
 			trail.append(last_pos + Vector3(randf_range(-0.12, 0.12), 0, randf_range(-0.12, 0.12)))
 			snow_mat.set_shader_parameter("trail", trail)
-
 
 func _setup_particles(is_snow: bool) -> void:
 	if not rain:
