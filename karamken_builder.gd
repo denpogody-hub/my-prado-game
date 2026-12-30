@@ -1488,3 +1488,184 @@ if (is_winter) {
 	add_child(mi)
 
 	var cps: int = maxi(1, terrain_chunks_per_side)
+	while res % cps != 0 and cps > 1:
+		cps -= 1
+	var qpc: int = int(float(res) / float(cps))
+	var vpc: int = qpc + 1
+	for cz in range(cps):
+		for cx in range(cps):
+			var gx0: int = cx * qpc
+			var gz0: int = cz * qpc
+			var verts := PackedVector3Array()
+			var nrs := PackedVector3Array()
+			var uvs := PackedVector2Array()
+			var indices := PackedInt32Array()
+			verts.resize(vpc * vpc)
+			nrs.resize(vpc * vpc)
+			uvs.resize(vpc * vpc)
+			for lz in range(vpc):
+				for lx in range(vpc):
+					var gxi: int = gx0 + lx
+					var gzi: int = gz0 + lz
+					var src: int = gzi * grid_w + gxi
+					var dst: int = lz * vpc + lx
+					verts[dst] = Vector3(float(lx) * step, raw_h[src], float(lz) * step)
+					nrs[dst] = normals[src]
+					uvs[dst] = Vector2(float(gxi) / float(res), float(gzi) / float(res))
+			for lz in range(qpc):
+				for lx in range(qpc):
+					var i0: int = lz * vpc + lx
+					var i1: int = i0 + 1
+					var i2: int = i0 + vpc
+					var i3: int = i2 + 1
+					indices.append(i0); indices.append(i1); indices.append(i2)
+					indices.append(i1); indices.append(i3); indices.append(i2)
+			var arrays := []
+			arrays.resize(Mesh.ARRAY_MAX)
+			arrays[Mesh.ARRAY_VERTEX] = verts
+			arrays[Mesh.ARRAY_NORMAL] = nrs
+			arrays[Mesh.ARRAY_TEX_UV] = uvs
+			arrays[Mesh.ARRAY_INDEX] = indices
+			var am := ArrayMesh.new()
+			am.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+			var cmi := MeshInstance3D.new()
+			cmi.name = "Chunk_%d_%d" % [cx, cz]
+			cmi.mesh = am
+			cmi.material_override = mat
+			cmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			cmi.position = Vector3(-half + float(gx0) * step, 0.0, -half + float(gz0) * step)
+			mi.add_child(cmi)
+
+	var sb := StaticBody3D.new()
+	var cs := CollisionShape3D.new()
+	var hshape := HeightMapShape3D.new()
+	hshape.map_width = grid_w
+	hshape.map_depth = grid_w
+	hshape.map_data = raw_h
+	cs.shape = hshape
+	cs.scale = Vector3(step, 1.0, step)
+	cs.position = Vector3.ZERO
+	sb.add_child(cs)
+	mi.add_child(sb)
+	if get_tree() and get_tree().edited_scene_root:
+		mi.owner = get_tree().edited_scene_root
+		sb.owner = get_tree().edited_scene_root
+		cs.owner = get_tree().edited_scene_root
+	print("=== РЕЛЬЕФ: кусков %d | гребни и кулуары запечены ===" % (cps * cps))
+
+func _build_highres_snow_patch() -> void:
+	if snow_patch:
+		snow_patch.queue_free()
+	if baked_heights.is_empty() or baked_grid_w < 2:
+		return
+	var h_img := Image.create_from_data(baked_grid_w, baked_grid_w, false, Image.FORMAT_RF, baked_heights.to_byte_array())
+	var h_tex := ImageTexture.create_from_image(h_img)
+	var pm := PlaneMesh.new()
+	pm.size = Vector2(56.0, 56.0)
+	pm.subdivide_width = 80
+	pm.subdivide_depth = 80
+	var sh := Shader.new()
+	sh.code = """
+shader_type spatial;
+render_mode blend_mix, depth_draw_opaque, cull_back, diffuse_burley, specular_schlick_ggx;
+uniform sampler2D height_tex : filter_nearest, repeat_disable;
+uniform sampler2D trail_tex : filter_linear, repeat_disable;
+uniform sampler2D micro_tex : filter_linear_mipmap, repeat_enable;
+uniform vec2 trail_origin = vec2(0.0);
+uniform float trail_size = 128.0;
+uniform float micro_tile = 9.0;
+uniform vec3 terrain_offset;
+uniform float map_size = 61440.0;
+uniform float grid_res = 768.0;
+uniform vec3 player_pos = vec3(0.0);
+varying float v_d;
+varying float v_h;
+varying float v_edge_fade;
+varying vec2 v_wp_xz;
+float get_exact_triangle_y(vec2 world_xz) {
+vec2 local_xz = world_xz - terrain_offset.xz;
+vec2 uv = clamp((local_xz + vec2(map_size * 0.5)) / map_size, vec2(0.0), vec2(1.0));
+vec2 gp = uv * grid_res;
+vec2 cell = floor(gp);
+vec2 f = fract(gp);
+float dim = grid_res + 1.0;
+float h00 = texture(height_tex, (cell + vec2(0.5, 0.5)) / dim).r;
+float h10 = texture(height_tex, (cell + vec2(1.5, 0.5)) / dim).r;
+float h01 = texture(height_tex, (cell + vec2(0.5, 1.5)) / dim).r;
+float h11 = texture(height_tex, (cell + vec2(1.5, 1.5)) / dim).r;
+float h;
+if (f.x + f.y <= 1.0) {
+h = h00 + f.x * (h10 - h00) + f.y * (h01 - h00);
+} else {
+h = h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11);
+}
+return h + terrain_offset.y;
+}
+float get_snow_h(vec2 xz, out float ind, out float dr) {
+dr = texture(micro_tex, xz / micro_tile).r;
+float h = dr * 0.15 + texture(micro_tex, xz / (micro_tile * 0.31)).g * 0.025;
+vec2 tuv = (xz - trail_origin) / trail_size + vec2(0.5);
+ind = 0.0;
+if (tuv.x > 0.0 && tuv.x < 1.0 && tuv.y > 0.0 && tuv.y < 1.0) {
+ind = texture(trail_tex, tuv).r;
+}
+ind = max(ind, smoothstep(0.42, 0.10, distance(xz, player_pos.xz)));
+return max(0.005, h - ind * 0.13);
+}
+void vertex() {
+vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+v_edge_fade = 1.0 - smoothstep(0.55, 0.96, length(VERTEX.xz) / 28.0);
+v_wp_xz = wp.xz;
+float ind;
+float dr;
+float sh = get_snow_h(wp.xz, ind, dr);
+float base_y = get_exact_triangle_y(wp.xz);
+VERTEX.y = base_y + sh * v_edge_fade + 0.015;
+v_d = ind * v_edge_fade;
+v_h = dr;
+float e = 0.16;
+float d1; float d2;
+float hx = get_exact_triangle_y(wp.xz + vec2(e, 0.0)) + get_snow_h(wp.xz + vec2(e, 0.0), d1, d2) * v_edge_fade;
+float hz = get_exact_triangle_y(wp.xz + vec2(0.0, e)) + get_snow_h(wp.xz + vec2(0.0, e), d1, d2) * v_edge_fade;
+float h0 = base_y + sh * v_edge_fade;
+NORMAL = normalize(vec3(h0 - hx, e, h0 - hz));
+}
+void fragment() {
+if (v_edge_fade < 0.01) discard;
+vec4 mic = texture(micro_tex, v_wp_xz / (micro_tile * 0.22));
+float sparkle = smoothstep(0.88, 0.99, mic.a);
+vec3 col = mix(vec3(0.42, 0.54, 0.72), vec3(0.76, 0.83, 0.93), smoothstep(0.18, 0.48, v_h));
+col = mix(col, vec3(0.92, 0.95, 0.99), smoothstep(0.48, 0.75, v_h));
+col = mix(col, vec3(0.28, 0.38, 0.56), v_d * 0.88);
+col -= (1.0 - mic.r) * 0.04;
+col += vec3(0.16, 0.18, 0.22) * sparkle;
+ALBEDO = col;
+ALPHA = v_edge_fade;
+NORMAL_MAP = normalize(vec3(-dFdx(mic.r) * 1.4, -dFdy(mic.r) * 1.4, 1.0)) * 0.5 + 0.5;
+NORMAL_MAP_DEPTH = 0.35;
+ROUGHNESS = 0.84;
+SPECULAR = 0.18;
+}
+"""
+	snow_patch_mat = ShaderMaterial.new()
+	snow_patch_mat.shader = sh
+	snow_patch_mat.set_shader_parameter("height_tex", h_tex)
+	snow_patch_mat.set_shader_parameter("micro_tex", micro_tex)
+	snow_patch_mat.set_shader_parameter("micro_tile", MICRO_TILE_M)
+	snow_patch_mat.set_shader_parameter("terrain_offset", terrain_offset)
+	snow_patch_mat.set_shader_parameter("map_size", map_size_meters)
+	snow_patch_mat.set_shader_parameter("grid_res", float(baked_grid_w - 1))
+	trail_img = Image.create(TRAIL_PX, TRAIL_PX, false, Image.FORMAT_R8)
+	trail_img.fill(Color(0, 0, 0, 1))
+	trail_tex = ImageTexture.create_from_image(trail_img)
+	snow_patch_mat.set_shader_parameter("trail_tex", trail_tex)
+	snow_patch_mat.set_shader_parameter("trail_size", TRAIL_M)
+	snow_patch_mat.set_shader_parameter("trail_origin", trail_origin)
+	snow_patch = MeshInstance3D.new()
+	snow_patch.name = "SnowDetailPatch"
+	snow_patch.mesh = pm
+	snow_patch.material_override = snow_patch_mat
+	snow_patch.custom_aabb = AABB(Vector3(-200.0, -1000.0, -200.0), Vector3(400.0, 2000.0, 400.0))
+	snow_patch.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	snow_patch.visible = false
+	add_child(snow_patch)
